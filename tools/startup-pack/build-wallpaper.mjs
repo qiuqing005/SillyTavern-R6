@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const app = fileURLToPath(new URL('../../', import.meta.url));
+const source = path.resolve(process.argv[2] || 'fixtures/NVWA-Liquid-Glass/walls/liquid glass ink.png');
+const destination = path.join(app, 'dist', 'startup-pack');
+const sourceHash = '10ab5a4945036c11a4cb5f235a27b5d50726d6b2b148d01514ab74386868dc58';
+const outputHash = '15c285a399375a89403342812fff4d9d003a5a4f1ec91c4fa1fd0971c3c98687';
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const input = await readFile(source);
+assert.equal(sha(input), sourceHash, 'Wallpaper source is not the verified original');
+await mkdir(destination, { recursive: true });
+const output = path.join(destination, 'wallpaper.webp');
+const encode = spawnSync('ffmpeg', ['-v', 'error', '-y', '-i', source, '-frames:v', '1', '-c:v', 'libwebp', '-quality', '96', '-compression_level', '6', output], { encoding: 'utf8', windowsHide: true });
+assert.equal(encode.status, 0, encode.stderr || String(encode.error));
+const image = await readFile(output);
+assert.equal(sha(image), outputHash, 'Encoded wallpaper differs from the reviewed artifact');
+const manifest = { version: 1, source: sourceHash, webp: sha(image), width: 1800, height: 1800, quality: 96 };
+await writeFile(path.join(destination, 'wallpaper.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+console.log(JSON.stringify({ ...manifest, originalBytes: input.length, webpBytes: image.length }));

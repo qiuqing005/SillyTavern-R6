@@ -1,0 +1,26 @@
+html[data-startup-styles-loading] body > div {
+    display: none !important;
+}
+
+html[data-startup-appearance-loading] :is(#top-bar, #top-settings-holder, #sheld, #bg1) {
+    opacity: 0 !important;
+}
+
+#startup-status {
+    position: absolute;
+    z-index: 31;
+    inset: calc(var(--topBarBlockSize) + 1rem) 0 auto;
+    margin-inline: auto;
+    width: fit-content;
+    max-width: calc(100% - 2rem);
+    color: var(--SmartThemeBodyColor);
+    font: 0.875rem/1.4 system-ui, sans-serif;
+    text-align: center;
+    pointer-events: none;
+}
+
+#top-settings-holder[data-startup-inert] > .drawer > .drawer-toggle .drawer-icon,
+#send_form:where([data-startup-inert] *) #options_button,
+#send_form:where([data-startup-inert] *) #send_textarea {
+    opacity: 0.7;
+}
