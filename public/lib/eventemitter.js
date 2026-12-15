@@ -27,11 +27,13 @@ if (typeof Array.prototype.indexOf === 'function') {
 /**
  * Creates an event emitter.
  * @param {string[]} autoFireAfterEmit Auto-fire event names
+ * @param {string[]} quietEvents High-frequency events logged only with tracing enabled
  */
-var EventEmitter = function (autoFireAfterEmit = []) {
+var EventEmitter = function (autoFireAfterEmit = [], quietEvents = []) {
     this.events = {};
     this.autoFireLastArgs = new Map();
     this.autoFireAfterEmit = new Set(autoFireAfterEmit);
+    this.quietEvents = new Set(quietEvents);
 };
 
 /**
@@ -131,7 +133,7 @@ EventEmitter.prototype.emit = async function (event) {
     let args = [].slice.call(arguments, 1);
     if (localStorage.getItem('eventTracing') === 'true') {
         console.trace('Event emitted: ' + event, args);
-    } else {
+    } else if (!this.quietEvents.has(event)) {
         console.debug('Event emitted: ' + event);
     }
 
@@ -161,7 +163,7 @@ EventEmitter.prototype.emitAndWait = function (event) {
     let args = [].slice.call(arguments, 1);
     if (localStorage.getItem('eventTracing') === 'true') {
         console.trace('Event emitted: ' + event, args);
-    } else {
+    } else if (!this.quietEvents.has(event)) {
         console.debug('Event emitted: ' + event);
     }
 

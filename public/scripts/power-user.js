@@ -427,21 +427,9 @@ export function collapseNewlines(x) {
  * "^example * text* * harder problem *\n" // "^example *text* *harder problem*\n"
  */
 export function fixMarkdown(text, forDisplay) {
-    // Find pairs of formatting characters and capture the text in between them
-    const format = /([*_]{1,2})([\s\S]*?)\1/gm;
-    let matches = [];
-    let match;
-    while ((match = format.exec(text)) !== null) {
-        matches.push(match);
-    }
-
-    // Iterate through the matches and replace adjacent spaces immediately beside formatting characters
-    let newText = text;
-    for (let i = matches.length - 1; i >= 0; i--) {
-        let matchText = matches[i][0];
-        let replacementText = matchText.replace(/(\*|_)([\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]+)|([\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]+)(\*|_)/g, '$1$4');
-        newText = newText.slice(0, matches[i].index) + replacementText + newText.slice(matches[i].index + matchText.length);
-    }
+    // The matches do not overlap. Build the result once, even for long replies.
+    const newText = text.replace(/([*_]{1,2})([\s\S]*?)\1/gm, match =>
+        match.replace(/(\*|_)([\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]+)|([\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]+)(\*|_)/g, '$1$4'));
 
     // Don't auto-fix asterisks if this is a message clean-up procedure.
     // It botches the continue function. Apply this to display only.
@@ -449,6 +437,7 @@ export function fixMarkdown(text, forDisplay) {
         return newText;
     }
 
+    if (!newText.includes('*') && !newText.includes('"')) return newText;
     const splitText = newText.split('\n');
 
     // Fix asterisks, and quotes that are not paired
@@ -462,9 +451,7 @@ export function fixMarkdown(text, forDisplay) {
         }
     }
 
-    newText = splitText.join('\n');
-
-    return newText;
+    return splitText.join('\n');
 }
 
 function switchHotswap() {

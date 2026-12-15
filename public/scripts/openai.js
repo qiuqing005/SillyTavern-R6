@@ -1735,9 +1735,19 @@ function getChatCompletionErrorMessage(data, response) {
  * @param {boolean?} [options.quiet=false] Suppress toast messages
  */
 export function tryParseStreamingError(response, decoded, { quiet = false } = {}) {
+    let data;
     try {
-        const data = JSON.parse(decoded);
+        data = JSON.parse(decoded);
+    } catch {
+        return;
+    }
+    checkStreamingError(response, data, quiet);
+}
 
+// Share the parsed chunk with the normal stream consumer. Non-JSON chunks
+// still throw at the consumer's JSON.parse, unlike non-streaming HTTP errors.
+function checkStreamingError(response, data, quiet = false) {
+    try {
         if (!data) {
             return;
         }
@@ -1763,7 +1773,7 @@ export function tryParseStreamingError(response, decoded, { quiet = false } = {}
             throw new Error(data);
         }
     } catch {
-        // No JSON. Do nothing.
+        // Preserve the existing non-fatal handling of provider notifications.
     }
 }
 
@@ -3260,8 +3270,8 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null } =
                 if (done) return;
                 const rawData = value.data;
                 if (rawData === '[DONE]') return;
-                tryParseStreamingError(response, rawData);
                 const parsed = JSON.parse(rawData);
+                checkStreamingError(response, parsed);
 
                 if (canMultiSwipe && Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0) {
                     const swipeIndex = parsed.choices[0].index - 1;
@@ -3417,7 +3427,7 @@ function parseChatCompletionLogprobs(data) {
         case chat_completion_sources.XAI:
         case chat_completion_sources.CUSTOM:
         case chat_completion_sources.CHUTES:
-            if (!data.choices?.length) {
+            if (!data.choices?.[0]?.logprobs) {
                 return null;
             }
             // OpenAI Text Completion API is treated as a chat completion source

@@ -991,14 +991,13 @@ export function formatTime(seconds) {
  * countOccurrences('Hello, world!', 'x'); // 0
  */
 export function countOccurrences(string, character) {
+    if (typeof character !== 'string') return 0;
+    if (character === '') return string.length;
     let count = 0;
-
-    for (let i = 0; i < string.length; i++) {
-        if (string.substring(i, i + character.length) === character) {
-            count++;
-        }
+    // Advance one code unit so overlapping Markdown fences still count.
+    for (let i = string.indexOf(character); i !== -1; i = string.indexOf(character, i + 1)) {
+        count++;
     }
-
     return count;
 }
 

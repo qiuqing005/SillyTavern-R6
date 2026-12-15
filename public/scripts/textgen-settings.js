@@ -1319,9 +1319,8 @@ export async function generateTextGenWithStreaming(generate_data, signal) {
             if (done) return;
             if (value.data === '[DONE]') return;
 
-            tryParseStreamingError(response, value.data);
-
-            let data = JSON.parse(value.data);
+            const data = JSON.parse(value.data);
+            checkStreamingError(data);
 
             if (data?.choices?.[0]?.index > 0) {
                 const swipeIndex = data.choices[0].index - 1;
@@ -1436,6 +1435,10 @@ function tryParseStreamingError(response, decoded) {
         // No JSON. Do nothing.
     }
 
+    checkStreamingError(data);
+}
+
+function checkStreamingError(data) {
     const message = data?.error?.message || data?.error || data?.message || data?.detail;
 
     if (message) {

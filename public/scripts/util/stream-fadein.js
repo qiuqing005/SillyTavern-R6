@@ -138,13 +138,34 @@ export class StreamRenderer {
             return;
         }
 
-        // Compare detached snapshots. UI extensions may decorate the live nodes
-        // between frames, so comparing live markup would replace all paragraphs.
-        const template = document.createElement('template');
-        template.innerHTML = html;
-        let source = template.content.firstChild;
         let index = 0;
         let live = element.firstChild;
+        let offset = 0;
+        // Reuse only complete, byte-identical paragraphs from the sanitized
+        // snapshot. A plugin may decorate, move or replace the live nodes.
+        if (fade === this.#fade && html.length >= 2048) {
+            while (live && html.startsWith('<p>', offset)) {
+                const prior = this.#previous[index];
+                if (prior?.live !== live || prior.source.nodeName !== 'P') break;
+                const paragraph = prior.markup ??= prior.source.outerHTML;
+                if (!html.startsWith(paragraph, offset)) break;
+                offset += paragraph.length;
+                index++;
+                live = live.nextSibling;
+                // Never split a text node at the boundary of the parsed suffix.
+                const gap = this.#previous[index];
+                if (live && gap?.live === live && gap.source.nodeType === Node.TEXT_NODE
+                    && gap.source.data === '\n' && html.startsWith('\n<p>', offset)) {
+                    offset++;
+                    index++;
+                    live = live.nextSibling;
+                }
+            }
+        }
+
+        const template = document.createElement('template');
+        template.innerHTML = html.slice(offset);
+        let source = template.content.firstChild;
         while (fade === this.#fade && live && source) {
             const prior = this.#previous[index];
             if (prior?.live !== live || !prior.source.isEqualNode(source)) break;

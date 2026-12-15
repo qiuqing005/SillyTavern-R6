@@ -1,5 +1,4 @@
 import { power_user } from './power-user.js';
-import { delay } from './utils.js';
 
 // Symbol for not primary swipe error
 const NOT_PRIMARY = Symbol('not_primary_swipe');
@@ -8,22 +7,33 @@ const NOT_PRIMARY = Symbol('not_primary_swipe');
  * A stream which handles Server-Sent Events from a binary ReadableStream like you get from the fetch API.
  */
 class EventSourceStream {
-    constructor() {
+    /** @param {(event: MessageEvent | null) => void} [onArrival] Notify the smoother before it consumes an event. */
+    constructor(onArrival) {
         const decoder = new TextDecoderStream('utf-8');
 
-        let streamBuffer = '';
         let lastEventId = '';
+        let pending = '';
+        const separator = /\r\n\r\n|\r\r|\n\n/g;
 
-        function processChunk(controller) {
-            // Events are separated by two newlines
-            const events = streamBuffer.split(/\r\n\r\n|\r\r|\n\n/g);
-            if (events.length === 0) return;
+        function dispatch(controller, eventType, eventData) {
+            const event = new MessageEvent(eventType || 'message', { data: eventData, lastEventId });
+            onArrival?.(event);
+            controller.enqueue(event);
+        }
 
-            // The leftover text to remain in the buffer is whatever doesn't have two newlines after it. If the buffer ended
-            // with two newlines, this will be an empty string.
-            streamBuffer = events.pop();
-
-            for (const eventChunk of events) {
+        function processChunk(chunk, controller) {
+            // A separator can span reads. Do not rescan the entire partial event.
+            separator.lastIndex = Math.max(0, pending.length - 3);
+            const buffer = pending + chunk;
+            let start = 0;
+            let match;
+            while ((match = separator.exec(buffer)) !== null) {
+                const eventChunk = buffer.slice(start, match.index);
+                start = separator.lastIndex;
+                if (eventChunk.startsWith('data:') && !/[\n\r\u2028\u2029]/.test(eventChunk)) {
+                    dispatch(controller, 'message', eventChunk.slice(eventChunk[5] === ' ' ? 6 : 5));
+                    continue;
+                }
                 let eventType = '';
                 // Split up by single newlines.
                 const lines = eventChunk.split(/\n|\r|\r\n/g);
@@ -60,18 +70,17 @@ class EventSourceStream {
                     eventData = eventData.slice(0, -1);
                 }
 
-                // Trim the *last* trailing newline only.
-                const event = new MessageEvent(eventType || 'message', { data: eventData, lastEventId });
-                controller.enqueue(event);
+                dispatch(controller, eventType, eventData);
             }
+            pending = buffer.slice(start);
         }
 
         const sseStream = new TransformStream({
-            transform(chunk, controller) {
-                streamBuffer += chunk;
-                processChunk(controller);
+            transform: processChunk,
+            flush() {
+                onArrival?.(null);
             },
-        });
+        }, undefined, { highWaterMark: onArrival ? 1 : 0 });
 
         decoder.readable.pipeThrough(sseStream);
 
@@ -106,16 +115,34 @@ function getDelay(s) {
 }
 
 /**
+ * Split only while the current event is fresh. The unplayed suffix stays in one piece.
+ * @param {string} text Text from one provider field
+ * @param {() => boolean} catchUp Whether to deliver the rest now
+ * @returns {Generator<[string, boolean]>} Text fragment and whether it completes the field
+ */
+function* splitText(text, catchUp) {
+    let offset = 0;
+    for (const character of text) {
+        if (catchUp()) {
+            yield [text.slice(offset), true];
+            return;
+        }
+        offset += character.length;
+        yield [character, offset === text.length];
+    }
+}
+
+/**
  * Parses the stream data and returns the parsed data and the chunk to be sent.
  * @param {object} json The JSON data.
- * @returns {AsyncGenerator<{data: object, chunk: string, reasoning?: boolean}>} The parsed data and the chunk to be sent.
+ * @param {() => boolean} catchUp Whether to deliver the rest now
+ * @returns {Generator<{data: object, chunk: string, reasoning?: boolean}>} The parsed data and the chunk to be sent.
  */
-async function* parseStreamData(json) {
+function* parseStreamData(json, catchUp) {
     if (typeof json.delta === 'object' && typeof json.delta.message === 'object' && ['tool-plan-delta', 'content-delta'].includes(json.type)) {
         // Cohere
         const text = json?.delta?.message?.content?.text ?? '';
-        for (let i = 0; i < text.length; i++) {
-            const str = json.delta.message.content.text[i];
+        for (const [str] of splitText(text, catchUp)) {
             yield {
                 data: { ...json, delta: { message: { content: { text: str } } } },
                 chunk: str,
@@ -125,8 +152,7 @@ async function* parseStreamData(json) {
     } else if (typeof json.delta === 'object' && typeof json.delta.text === 'string') {
         // Claude
         if (json.delta.text.length > 0) {
-            for (let i = 0; i < json.delta.text.length; i++) {
-                const str = json.delta.text[i];
+            for (const [str] of splitText(json.delta.text, catchUp)) {
                 yield {
                     data: { ...json, delta: { text: str } },
                     chunk: str,
@@ -137,8 +163,7 @@ async function* parseStreamData(json) {
     } else if (typeof json.delta === 'object' && typeof json.delta.thinking === 'string') {
         // Claude (reasoning content)
         if (json.delta.thinking.length > 0) {
-            for (let i = 0; i < json.delta.thinking.length; i++) {
-                const str = json.delta.thinking[i];
+            for (const [str] of splitText(json.delta.thinking, catchUp)) {
                 yield {
                     data: { ...json, delta: { thinking: str } },
                     chunk: str,
@@ -163,12 +188,11 @@ async function* parseStreamData(json) {
             if (typeof json.candidates[0].content === 'object' && Array.isArray(json.candidates[i].content.parts)) {
                 for (let j = 0; j < json.candidates[i].content.parts.length; j++) {
                     if (typeof json.candidates[i].content.parts[j].text === 'string') {
-                        for (let k = 0; k < json.candidates[i].content.parts[j].text.length; k++) {
+                        for (const [part, isLastSymbol] of splitText(json.candidates[i].content.parts[j].text, catchUp)) {
                             const moreThanOnePart = json.candidates[i].content.parts.length > 1;
                             const isNotLastPart = j !== json.candidates[i].content.parts.length - 1;
-                            const isLastSymbol = k === json.candidates[i].content.parts[j].text.length - 1;
                             const addNewline = moreThanOnePart && isNotLastPart && isLastSymbol;
-                            const str = json.candidates[i].content.parts[j].text[k] + (addNewline ? '\n\n' : '');
+                            const str = part + (addNewline ? '\n\n' : '');
                             const candidateClone = structuredClone(json.candidates[0]);
                             candidateClone.content.parts[j].text = str;
                             candidateClone.content.parts = [candidateClone.content.parts[j]];
@@ -187,8 +211,7 @@ async function* parseStreamData(json) {
         return;
     } else if (typeof json.token === 'string' && json.token.length > 0) {
         // NovelAI / KoboldCpp Classic
-        for (let i = 0; i < json.token.length; i++) {
-            const str = json.token[i];
+        for (const [str] of splitText(json.token, catchUp)) {
             yield {
                 data: { ...json, token: str },
                 chunk: str,
@@ -201,8 +224,7 @@ async function* parseStreamData(json) {
         if (isNotPrimary) {
             throw new Error('Not a primary swipe', { cause: NOT_PRIMARY });
         }
-        for (let i = 0; i < json.content.length; i++) {
-            const str = json.content[i];
+        for (const [str] of splitText(json.content, catchUp)) {
             yield {
                 data: { ...json, content: str },
                 chunk: str,
@@ -217,8 +239,7 @@ async function* parseStreamData(json) {
         }
 
         if (typeof json.choices[0].text === 'string' && json.choices[0].text.length > 0) {
-            for (let j = 0; j < json.choices[0].text.length; j++) {
-                const str = json.choices[0].text[j];
+            for (const [str] of splitText(json.choices[0].text, catchUp)) {
                 const choiceClone = structuredClone(json.choices[0]);
                 choiceClone.text = str;
                 const choices = [choiceClone];
@@ -229,8 +250,7 @@ async function* parseStreamData(json) {
             }
             return;
         } else if (typeof json.choices[0].thinking === 'string' && json.choices[0].thinking.length > 0) {
-            for (let j = 0; j < json.choices[0].thinking.length; j++) {
-                const str = json.choices[0].thinking[j];
+            for (const [str] of splitText(json.choices[0].thinking, catchUp)) {
                 const choiceClone = structuredClone(json.choices[0]);
                 choiceClone.thinking = str;
                 const choices = [choiceClone];
@@ -243,8 +263,7 @@ async function* parseStreamData(json) {
             return;
         } else if (typeof json.choices[0].delta === 'object') {
             if (typeof json.choices[0].delta.text === 'string' && json.choices[0].delta.text.length > 0) {
-                for (let j = 0; j < json.choices[0].delta.text.length; j++) {
-                    const str = json.choices[0].delta.text[j];
+                for (const [str] of splitText(json.choices[0].delta.text, catchUp)) {
                     const choiceClone = structuredClone(json.choices[0]);
                     choiceClone.delta.text = str;
                     const choices = [choiceClone];
@@ -255,9 +274,7 @@ async function* parseStreamData(json) {
                 }
                 return;
             } else if (typeof json.choices[0].delta.reasoning_content === 'string' && json.choices[0].delta.reasoning_content.length > 0) {
-                for (let j = 0; j < json.choices[0].delta.reasoning_content.length; j++) {
-                    const str = json.choices[0].delta.reasoning_content[j];
-                    const isLastSymbol = j === json.choices[0].delta.reasoning_content.length - 1;
+                for (const [str, isLastSymbol] of splitText(json.choices[0].delta.reasoning_content, catchUp)) {
                     const choiceClone = structuredClone(json.choices[0]);
                     choiceClone.delta.reasoning_content = str;
                     choiceClone.delta.content = isLastSymbol ? choiceClone.delta.content : '';
@@ -270,9 +287,7 @@ async function* parseStreamData(json) {
                 }
                 return;
             } else if (typeof json.choices[0].delta.reasoning === 'string' && json.choices[0].delta.reasoning.length > 0) {
-                for (let j = 0; j < json.choices[0].delta.reasoning.length; j++) {
-                    const str = json.choices[0].delta.reasoning[j];
-                    const isLastSymbol = j === json.choices[0].delta.reasoning.length - 1;
+                for (const [str, isLastSymbol] of splitText(json.choices[0].delta.reasoning, catchUp)) {
                     const choiceClone = structuredClone(json.choices[0]);
                     choiceClone.delta.reasoning = str;
                     choiceClone.delta.content = isLastSymbol ? choiceClone.delta.content : '';
@@ -285,8 +300,7 @@ async function* parseStreamData(json) {
                 }
                 return;
             } else if (typeof json.choices[0].delta.content === 'string' && json.choices[0].delta.content.length > 0) {
-                for (let j = 0; j < json.choices[0].delta.content.length; j++) {
-                    const str = json.choices[0].delta.content[j];
+                for (const [str] of splitText(json.choices[0].delta.content, catchUp)) {
                     const choiceClone = structuredClone(json.choices[0]);
                     choiceClone.delta.content = str;
                     const choices = [choiceClone];
@@ -299,8 +313,7 @@ async function* parseStreamData(json) {
             } else if (Array.isArray(json.choices[0].delta.content) && json.choices[0].delta.content.length > 0) {
                 if (Array.isArray(json.choices[0].delta.content[0].thinking) && json.choices[0].delta.content[0].thinking.length > 0) {
                     if (typeof json.choices[0].delta.content[0].thinking[0].text === 'string' && json.choices[0].delta.content[0].thinking[0].text.length > 0) {
-                        for (let j = 0; j < json.choices[0].delta.content[0].thinking[0].text.length; j++) {
-                            const str = json.choices[0].delta.content[0].thinking[0].text[j];
+                        for (const [str] of splitText(json.choices[0].delta.content[0].thinking[0].text, catchUp)) {
                             const choiceClone = structuredClone(json.choices[0]);
                             choiceClone.delta.content[0].thinking[0].text = str;
                             const choices = [choiceClone];
@@ -316,8 +329,7 @@ async function* parseStreamData(json) {
             }
         } else if (typeof json.choices[0].message === 'object') {
             if (typeof json.choices[0].message.content === 'string' && json.choices[0].message.content.length > 0) {
-                for (let j = 0; j < json.choices[0].message.content.length; j++) {
-                    const str = json.choices[0].message.content[j];
+                for (const [str] of splitText(json.choices[0].message.content, catchUp)) {
                     const choiceClone = structuredClone(json.choices[0]);
                     choiceClone.message.content = str;
                     const choices = [choiceClone];
@@ -335,19 +347,23 @@ async function* parseStreamData(json) {
 }
 
 /**
- * Like the default one, but multiplies the events by the number of letters in the event data.
+ * Pace the newest event only. One event of read-ahead wakes playback on new data or EOF.
  */
 export class SmoothEventSourceStream extends EventSourceStream {
     constructor() {
-        super();
+        let latest;
+        let resume;
+        let deadline;
+        super(event => {
+            latest = event;
+            deadline = performance.now() + 120;
+            resume?.();
+        });
         let lastStr = '';
         const transformStream = new TransformStream({
-            async transform(chunk, controller) {
-                const event = chunk;
+            async transform(event, controller) {
                 const data = event.data;
                 try {
-                    const hasFocus = document.hasFocus();
-
                     if (data === '[DONE]') {
                         lastStr = '';
                         return controller.enqueue(event);
@@ -355,15 +371,28 @@ export class SmoothEventSourceStream extends EventSourceStream {
 
                     const json = JSON.parse(data);
 
-                    if (!json) {
+                    const hasFocus = document.hasFocus();
+                    const catchUp = () => event !== latest || !hasFocus || !power_user.smooth_streaming || performance.now() >= deadline;
+                    // Multipart Gemini events still need to be unpacked for the consumer.
+                    if (!json || json.choices?.[0]?.delta?.tool_calls || (catchUp() && !Array.isArray(json.candidates))) {
                         lastStr = '';
                         return controller.enqueue(event);
                     }
 
-                    for await (const parsed of parseStreamData(json)) {
-                        !(power_user.smooth_streaming_no_think && parsed.reasoning) && hasFocus && await delay(getDelay(lastStr));
-                        controller.enqueue(new MessageEvent(event.type, { data: JSON.stringify(parsed.data) }));
-                        lastStr = parsed.chunk;
+                    for (const parsed of parseStreamData(json, catchUp)) {
+                        const wait = Math.min(getDelay(lastStr), deadline - performance.now());
+                        if (wait > 0 && !catchUp() && !(power_user.smooth_streaming_no_think && parsed.reasoning)) {
+                            await new Promise(resolve => {
+                                const timer = setTimeout(resolve, wait);
+                                resume = () => {
+                                    clearTimeout(timer);
+                                    resolve();
+                                };
+                            });
+                            resume = undefined;
+                        }
+                        controller.enqueue(new MessageEvent(event.type, { data: JSON.stringify(parsed.data), lastEventId: event.lastEventId }));
+                        lastStr = parsed.chunk.at(-1);
                     }
                 } catch (error) {
                     if (error instanceof Error && error.cause !== NOT_PRIMARY) {

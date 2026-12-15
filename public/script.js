@@ -2004,23 +2004,27 @@ export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, san
         mes = mes.replaceAll('\\end{align*}', '$$');
         mes = converter.makeHtml(mes);
 
-        mes = mes.replace(/<code(.*)>[\s\S]*?<\/code>/g, function (match) {
-            // Firefox creates extra newlines from <br>s in code blocks, so we replace them before converting newlines to <br>s.
-            return match.replace(/\n/gm, '\u0000');
-        });
-        mes = mes.replace(/\u0000/g, '\n'); // Restore converted newlines
+        if (mes.includes('<code')) {
+            mes = mes.replace(/<code(.*)>[\s\S]*?<\/code>/g, function (match) {
+                // Firefox creates extra newlines from <br>s in code blocks.
+                return match.replace(/\n/gm, '\u0000');
+            });
+        }
+        if (mes.includes('\u0000')) mes = mes.replace(/\u0000/g, '\n');
         mes = mes.trim();
 
-        mes = mes.replace(/<code(.*)>[\s\S]*?<\/code>/g, function (match) {
-            return match.replace(/&amp;/g, '&');
-        });
+        if (mes.includes('&amp;') && mes.includes('<code')) {
+            mes = mes.replace(/<code(.*)>[\s\S]*?<\/code>/g, function (match) {
+                return match.replace(/&amp;/g, '&');
+            });
+        }
 
         mes = MessageFormatter.runStage(MessageFormatter.stage.AFTER_MARKDOWN, mes,
             { ch_name, isSystem, isUser, messageId, isReasoning },
         );
     }
 
-    if (!power_user.allow_name2_display && ch_name && !isUser && !isSystem) {
+    if (!power_user.allow_name2_display && ch_name && !isUser && !isSystem && mes.includes(`${ch_name}:`)) {
         mes = mes.replace(new RegExp(`(^|\n)${escapeRegex(ch_name)}:`, 'g'), '$1');
     }
 
@@ -3946,10 +3950,13 @@ class StreamingProcessor {
 
         try {
             const sw = new Stopwatch(1000 / power_user.streaming_fps);
-            const timestamps = [];
+            let firstTokenAt, lastTokenAt, tokenCount = 0;
+            let latestText;
+            const render = () => this.onProgressStreaming(this.messageId, this.continueMessage + latestText);
             for await (const { text, swipes, logprobs, toolCalls, state } of this.generator()) {
                 const now = Date.now();
-                timestamps.push(now);
+                if (tokenCount++ === 0) firstTokenAt = now;
+                lastTokenAt = now;
                 if (!this.timeToFirstToken) {
                     this.timeToFirstToken = now - this.createdAt.getTime();
                 }
@@ -3968,10 +3975,11 @@ class StreamingProcessor {
                 this.images = state?.images ?? [];
                 this.reasoningSignature = state?.signature ?? null;
                 await eventSource.emit(event_types.STREAM_TOKEN_RECEIVED, text);
-                await sw.tick(async () => await this.onProgressStreaming(this.messageId, this.continueMessage + text));
+                latestText = text;
+                await sw.tick(render);
             }
-            const seconds = (timestamps[timestamps.length - 1] - timestamps[0]) / 1000;
-            console.warn(`Stream stats: ${timestamps.length} tokens, ${seconds.toFixed(2)} seconds, rate: ${Number(timestamps.length / seconds).toFixed(2)} TPS`);
+            const seconds = tokenCount ? (lastTokenAt - firstTokenAt) / 1000 : 0;
+            console.warn(`Stream stats: ${tokenCount} tokens, ${seconds.toFixed(2)} seconds, rate: ${Number(tokenCount / seconds).toFixed(2)} TPS`);
         } catch (err) {
             // in the case of a self-inflicted abort, we have already cleaned up
             if (!this.isFinished) {
@@ -6544,8 +6552,8 @@ export function cleanUpMessage({ getMessage, isImpersonate, isContinue, displayI
 
     for (const stoppingString of stoppingStrings) {
         if (stoppingString.length) {
-            for (let j = stoppingString.length; j > 0; j--) {
-                if (getMessage.slice(-j) === stoppingString.slice(0, j)) {
+            for (let j = Math.min(stoppingString.length, getMessage.length); j > 0; j--) {
+                if (getMessage[getMessage.length - j] === stoppingString[0] && getMessage.endsWith(stoppingString.slice(0, j))) {
                     getMessage = getMessage.slice(0, -j);
                     break;
                 }
@@ -6626,7 +6634,7 @@ export function cleanUpMessage({ getMessage, isImpersonate, isContinue, displayI
         getMessage = cleanGroupMessage(getMessage);
     }
 
-    if (!power_user.allow_name2_display) {
+    if (!power_user.allow_name2_display && getMessage.includes(`${name2}:`)) {
         const name2Escaped = escapeRegex(name2);
         getMessage = getMessage.replace(new RegExp(`(^|\n)${name2Escaped}:\\s*`, 'g'), '$1');
     }

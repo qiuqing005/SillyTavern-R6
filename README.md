@@ -1,9 +1,12 @@
-# SillyTavern R6.2
+# SillyTavern R6.3
 
-基于 [SillyTavern 1.19.1](https://github.com/SillyTavern/SillyTavern/tree/82b64a45c34facbc98ff4b9f33c067d3ccab6a17) 的非官方修改版。2026-12-14 整理，主要改善打开酒馆和长对话流式输出时的体验。[安卓版本](https://github.com/qiuqing005/SillyDroid-R6) 单独维护。
+基于 [SillyTavern 1.19.1](https://github.com/SillyTavern/SillyTavern/tree/82b64a45c34facbc98ff4b9f33c067d3ccab6a17) 的非官方修改版。2026-12-15 整理，主要改善打开酒馆和长对话流式输出时的体验。[安卓版本](https://github.com/qiuqing005/SillyDroid-R6) 单独维护。
+
+[下载 R6.3 网页版和校验文件](https://github.com/qiuqing005/SillyTavern-R6/releases/tag/v6.3.0)
 
 ## 改了什么
 
+- R6.3 减少流式事件解析、Markdown 修复和段落更新的重复工作。关闭平滑流式时按原顺序交付数据，开启时在新数据或结束信号到达后追赶积压。保留原有刷新设置和插件回调。仅在开启事件追踪时记录逐包调试信息。
 - 启动时按当前账号读取服务端设置，优先加载所选背景、主题和输入框。可以提前打字，发送仍等初始化完成。设置并发写入发生冲突时会阻止旧页面覆盖新内容。
 - 构建脚本预处理核心样式、模板和模块。运行时校验内容指纹，保留扩展加载路径。更新前端源码后请重新生成启动包。
 - 长回复会复用未变化的普通段落，保留正则、Markdown、净化和格式化钩子。复杂内容回到常规渲染，结束时完整格式化并保存。阅读历史时保留滚动位置。

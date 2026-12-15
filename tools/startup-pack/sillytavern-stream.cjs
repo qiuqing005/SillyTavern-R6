@@ -14,6 +14,7 @@ const mobile = Object.hasOwn(args, 'mobile');
 const plain = Object.hasOwn(args, 'plain');
 const scroll = args.scroll || 'follow';
 const fade = Object.hasOwn(args, 'fade');
+const smooth = Object.hasOwn(args, 'smooth');
 const profile = Object.hasOwn(args, 'profile');
 const compat = Object.hasOwn(args, 'compat');
 const candidate = workspace;
@@ -23,6 +24,9 @@ const history = Number(args.history || 160);
 const size = Number(args.size || 16000);
 const ticks = Number(args.ticks || 125);
 const interval = Number(args.interval || 20);
+const burst = Number(args.burst || 1);
+const maxTail = Number(args['max-tail'] || 500);
+assert.ok(Number.isSafeInteger(burst) && burst > 0);
 const paragraph = 'The old city slept under the stars. *The clock struck twelve.* **Chapter 7**: a letter was waiting by the window. '
     + '\u6df1\u591c\u7684\u706f\u5149\u7167\u4eae\u4e86\u8857\u89d2\uff0c\u8fd9\u662f\u4e00\u6bb5\u6d4b\u8bd5\u5bf9\u8bdd\u3002\n\n';
 
@@ -40,7 +44,7 @@ async function setup(api, root) {
     assert.equal((await api('/api/chats/save', { avatar_url: avatar, file_name: chat,
         chat: [{ user_name: 'User', character_name: 'Assistant', chat_metadata: { integrity: 'test' } }, ...rows] })).status, 200);
     Object.assign(settings.power_user, { auto_load_chat: true, chat_truncation: history + 5, streaming_fps: 30,
-        stream_fade_in: fade, auto_scroll_chat_to_bottom: scroll !== 'disabled' });
+        smooth_streaming: smooth, stream_fade_in: fade, auto_scroll_chat_to_bottom: scroll !== 'disabled' });
     if (compat) settings.power_user.reasoning = { ...settings.power_user.reasoning, auto_parse: true, prefix: '<think>', suffix: '</think>' };
     if (plain) settings.extension_settings.disabledExtensions = ['third-party/NVWA-Liquid-Glass'];
     settings.oai_settings = { ...settings.oai_settings, openai_model: 'gpt-4-turbo', stream_openai: true, openai_max_tokens: 2048, openai_max_context: 128000 };
@@ -48,7 +52,7 @@ async function setup(api, root) {
     return { avatar_url: avatar, file_name: chat };
 }
 
-async function exercise({ reply, ticks, interval, history, scroll, thought }) {
+async function exercise({ reply, ticks, interval, burst, history, scroll, thought, smooth }) {
     const app = await import('/script.js');
     const { oai_settings } = await import('/scripts/openai.js');
     app.setOnlineStatus('Local fixture');
@@ -59,6 +63,7 @@ async function exercise({ reply, ticks, interval, history, scroll, thought }) {
     const original = window.fetch;
     const frames = [], tokenTimes = [], paints = [], longTasks = [], slowFrames = [];
     let start, end, raf, requests = 0, lastToken, formatted, changes = 0, last, observer;
+    let sent, displayed, pendingChars;
     let readingTop = null, readingDrift = 0, removed = 0;
     const raw = thought ? `<think>${thought}</think>\n\n${reply}` : reply;
     let exact = true, thoughtDone = 0, swapped = false, replacedAtFinish = false;
@@ -103,7 +108,9 @@ async function exercise({ reply, ticks, interval, history, scroll, thought }) {
                 swapped = true;
             }
         }
-        if (text !== raw.slice(0, Math.floor(raw.length * tokenTimes.length / ticks))) exact = false;
+        const length = smooth ? text.length : Math.floor(raw.length * tokenTimes.length / ticks);
+        const offset = lastToken?.length ?? 0;
+        if (text.length !== length || length < offset || text.slice(offset) !== raw.slice(offset, length)) exact = false;
         lastToken = text;
     };
     app.eventSource.on(app.event_types.STREAM_TOKEN_RECEIVED, onToken);
@@ -117,29 +124,38 @@ async function exercise({ reply, ticks, interval, history, scroll, thought }) {
                 let i = 0;
                 const emit = data => controller.enqueue(encoder.encode(`data: ${data}\n\n`));
                 const send = () => {
+                    const before = i;
+                    const batchEnd = Math.min(ticks, i + burst);
+                    do {
+                        const content = raw.slice(Math.floor(raw.length * i / ticks), Math.floor(raw.length * (i + 1) / ticks));
+                        emit(JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason: null }] }));
+                        i++;
+                    } while (i < batchEnd);
                     if (i === ticks) {
                         emit('[DONE]');
+                        sent = performance.now();
+                        pendingChars = raw.length - (lastToken?.length ?? 0);
                         controller.close();
                         return;
                     }
-                    const content = raw.slice(Math.floor(raw.length * i / ticks), Math.floor(raw.length * (i + 1) / ticks));
-                    emit(JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason: null }] }));
-                    i++;
-                    if (i === Math.floor(ticks / 3) && scroll !== 'follow') {
+                    if (before < ticks / 3 && i >= ticks / 3 && scroll !== 'follow') {
                         chat.scrollTop = Math.max(0, chat.scrollHeight - chat.clientHeight - 1200);
                         readingTop = chat.scrollTop;
                     }
-                    if (i === Math.floor(2 * ticks / 3) && scroll === 'resume') {
+                    if (before < 2 * ticks / 3 && i >= 2 * ticks / 3 && scroll === 'resume') {
                         readingTop = null;
                         chat.scrollTop = chat.scrollHeight;
                     }
-                    setTimeout(send, Math.max(1, start + i * interval - performance.now()));
+                    setTimeout(send, Math.max(1, start + i / burst * interval - performance.now()));
                 };
                 start = performance.now();
                 raf = requestAnimationFrame(frame);
                 observer = new MutationObserver(records => {
                     if (records.some(record => (record.target.parentElement?.closest('.mes_text, .mes_reasoning') || record.target.matches?.('.mes_text, .mes_reasoning')))) {
                         paints.push(performance.now());
+                        if (sent && !displayed && lastToken === raw && chat.querySelector('.mes.last_mes .mes_text')?.textContent.includes('END_STREAM_TEST')) {
+                            displayed = performance.now();
+                        }
                         changes += records.length;
                         for (const record of records) removed += record.removedNodes.length;
                     }
@@ -167,6 +183,8 @@ async function exercise({ reply, ticks, interval, history, scroll, thought }) {
         const round = n => Math.round(n * 10) / 10;
         return {
             count, requests, tokens: tokenTimes.length, updates: paints.length, changes, removed, readingDrift, slowFrames,
+            upstream: round(sent - start), pendingChars, tokenTail: round(tokenTimes.at(-1) - sent),
+            displayTail: round(displayed - sent), finishTail: round(end - sent),
             time: round(end - start), frames: frames.length, p95: round(sorted[Math.floor(sorted.length * .95)] || 0),
             worst: round(Math.max(...frames)), stalls: frames.filter(x => x > 50.5).length, longTasks: longTasks.length,
             overrun: Math.round(frames.reduce((sum, n) => sum + Math.max(0, n - 25), 0)),
@@ -186,6 +204,127 @@ async function exercise({ reply, ticks, interval, history, scroll, thought }) {
         tasks.disconnect();
         app.eventSource.removeListener(app.event_types.STREAM_TOKEN_RECEIVED, onToken);
     }
+}
+
+async function checkSmoothStream() {
+    const { getEventSourceStream } = await import('/scripts/sse-stream.js');
+    const { power_user } = await import('/scripts/power-user.js');
+    if (!power_user.smooth_streaming || !document.hasFocus()) throw new Error('Smooth streaming inactive');
+    const encoder = new TextEncoder();
+    const delta = content => ({ choices: [{ index: 0, delta: { content } }] });
+    const tool = { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: 'fixture' } }] } }] };
+    const secondary = { choices: [{ index: 1, delta: { content: 'secondary' } }] };
+    const thought = { choices: [{ index: 0, delta: { reasoning_content: 'reasoning', content: 'answer' } }] };
+    const text = '!!' + 'test'.repeat(30);
+    for (const done of [true, false]) {
+        const stream = getEventSourceStream();
+        const writer = stream.writable.getWriter();
+        const reader = stream.readable.getReader();
+        const send = data => writer.write(encoder.encode(`data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`));
+        const received = [];
+        const consume = (async () => {
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                received.push(value.data === '[DONE]' ? value.data : JSON.parse(value.data));
+            }
+        })();
+        await send(delta(text));
+        await new Promise(resolve => setTimeout(resolve, 30));
+        const prefix = received.map(x => x.choices[0].delta.content).join('');
+        if (!prefix || prefix.length >= text.length) throw new Error('Missing live smoothing');
+        const start = performance.now();
+        if (done) {
+            await send(thought);
+            await send(tool);
+            await send(secondary);
+            await send('[DONE]');
+        }
+        await writer.close();
+        await consume;
+        if (performance.now() - start > 250) throw new Error(`Delayed ${done ? 'DONE' : 'EOF'}`);
+        if (done) {
+            if (received.pop() !== '[DONE]' || JSON.stringify(received.pop()) !== JSON.stringify(secondary)
+                || JSON.stringify(received.pop()) !== JSON.stringify(tool)) throw new Error('Control events changed');
+        }
+        const deltas = received.map(x => x.choices[0].delta);
+        if (deltas.map(x => x.content).join('') !== text + (done ? 'answer' : '')
+            || deltas.map(x => x.reasoning_content).join('') !== (done ? 'reasoning' : '')) throw new Error('Lost or repeated stream text');
+    }
+    return true;
+}
+
+async function checkStreamContracts() {
+    const { default: EventSourceStream } = await import('/scripts/sse-stream.js');
+    const { countOccurrences } = await import('/scripts/utils.js');
+    const { fixMarkdown } = await import('/scripts/power-user.js');
+    const { EventEmitter } = await import('/lib/eventemitter.js');
+    const check = (ok, name) => { if (!ok) throw Error(name); };
+    check(countOccurrences('````', '```') === 2 && countOccurrences('~~~x~~~~~', '~~~') === 4, 'overlapping fences');
+    check(fixMarkdown('** one ** and _ two _\n"open', true) === '**one** and _two_\n"open"', 'Markdown display');
+    check(fixMarkdown('** one ** and _ two _\n"open', false) === '**one** and _two_\n"open', 'Markdown cleanup');
+
+    const packet = 'id: 42\r\nevent: custom\r\ndata: first\r\ndata: second\r\n\r\n'
+        + 'data:  \u4e2d\u6587\u{1f4bb}\n\ndata:no-space\r\r: ping\n\ndata:\n\ndata: [DONE]\n\n';
+    const bytes = new TextEncoder().encode(packet);
+    for (const width of [1, 3, 19, bytes.length]) {
+        const stream = new EventSourceStream();
+        const writer = stream.writable.getWriter();
+        const reader = stream.readable.getReader();
+        const write = (async () => {
+            for (let n = 0; n < bytes.length; n += width) await writer.write(bytes.slice(n, n + width));
+            await writer.close();
+        })();
+        const events = [];
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            check(value.lastEventId === '42', 'event id');
+            events.push([value.type, value.data]);
+        }
+        await write;
+        check(JSON.stringify(events) === JSON.stringify([['custom', 'first\nsecond'], ['message', ' \u4e2d\u6587\u{1f4bb}'],
+            ['message', 'no-space'], ['message', ''], ['message', '[DONE]']]), `SSE framing at ${width}`);
+    }
+
+    // A failed upstream clears the transform's queue. Keep the ordinary
+    // stream backpressured while a plugin awaits each individual event.
+    const interrupted = new EventSourceStream();
+    const writer = interrupted.writable.getWriter();
+    const reader = interrupted.readable.getReader();
+    const disconnect = new Error('test disconnect');
+    const send = (async () => {
+        const encoder = new TextEncoder();
+        for (let i = 0; i < 8; i++) await writer.write(encoder.encode(`data: ${i}\n\n`));
+        await writer.abort(disconnect);
+    })();
+    const received = [];
+    let failure;
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            received.push(value.data);
+            await new Promise(resolve => setTimeout(resolve, 8));
+        }
+    } catch (error) { failure = error; }
+    await send;
+    check(failure === disconnect && received.join() === '0,1,2,3,4,5,6,7', `SSE disconnect: ${received}`);
+
+    const emitter = new EventEmitter([], ['token']);
+    const calls = [];
+    const second = value => calls.push(`after:${value}`);
+    emitter.on('token', async function (value) {
+        check(this === emitter, 'listener binding');
+        this.removeListener('token', second);
+        await new Promise(resolve => setTimeout(resolve, 1));
+        calls.push(`before:${value}`);
+    });
+    emitter.on('token', second);
+    await emitter.emit('token', 'a');
+    await emitter.emit('token', 'ab');
+    check(calls.join(',') === 'before:a,after:a,before:ab', 'async listener order or listener snapshot');
+    return true;
 }
 
 async function checkCompatibility() {
@@ -229,6 +368,18 @@ async function checkCompatibility() {
             check(first === target.firstChild, 'stable paragraph replaced');
             render('<p>rewritten</p>\n<pre><code>abc</code></pre>');
             check(!target.querySelector('code span'), 'segmented code');
+            const prose = '<p>paragraph <strong>abc</strong> &amp; xyz</p>\n'.repeat(60);
+            render(prose + '<p>tail</p>');
+            const stable = target.firstChild;
+            const changed = stable.nextElementSibling;
+            stable.classList.add('from-extension');
+            changed.replaceWith(changed.cloneNode(true));
+            renderer.render(target, prose + '<p>tail 2</p>', fade, false);
+            check(target.firstChild === stable && stable.classList.contains('from-extension'), 'lost live annotation');
+            stable.removeAttribute('class');
+            render(prose + '<p>tail 3</p>');
+            render(prose.replace('abc', 'replacement') + '<p>tail 4</p>');
+            render(prose.replaceAll('\n', '\n\n') + '<p>tail 5</p>');
             render('<p>updated</p>');
             render('<p>updated</p><details><summary>title</summary>body</details>');
             render('<p>after card</p>');
@@ -298,7 +449,7 @@ async function main() {
             await cdp.send('Profiler.start');
         }
         const thought = compat ? 'Testing reasoning. '.repeat(65) + 'THOUGHT_END' : '';
-        const metrics = await page.evaluate(exercise, { reply, ticks, interval, history, scroll, thought });
+        const metrics = await page.evaluate(exercise, { reply, ticks, interval, burst, history, scroll, thought, smooth });
         const after = await read();
         for (const key of ['LayoutDuration', 'RecalcStyleDuration', 'ScriptDuration', 'TaskDuration']) {
             metrics[key] = Math.round(1000 * (after[key] - before[key]));
@@ -311,13 +462,19 @@ async function main() {
         }
         const saved = (await api('/api/chats/get', savedChat)).data;
         metrics.persisted = saved.at(-1)?.mes === reply && saved.length === history + 3 && (!thought || saved.at(-1).extra?.reasoning === thought);
-        if (compat) metrics.widgets = await page.evaluate(checkCompatibility);
+        if (compat) {
+            metrics.widgets = await page.evaluate(checkCompatibility);
+            metrics.contracts = await page.evaluate(checkStreamContracts);
+        }
         await page.screenshot({ path: path.join(out, `${label}.png`) });
         console.log(JSON.stringify({ label, history, size, ...metrics, errors }));
-        await fs.writeFile(path.join(out, `${label}.json`), JSON.stringify({ label, history, size, ticks, interval, mobile, scroll, fade, metrics, errors }, null, 2));
+        await fs.writeFile(path.join(out, `${label}.json`), JSON.stringify({ label, history, size, ticks, interval, burst, mobile, scroll, fade, smooth, metrics, errors }, null, 2));
+        assert.ok(Number.isFinite(metrics.displayTail) && metrics.displayTail <= maxTail, `Display trailed the stream by ${metrics.displayTail}ms`);
+        if (smooth) await page.evaluate(checkSmoothStream);
         assert.deepEqual(errors, []);
         assert.equal(metrics.requests, 1);
-        assert.equal(metrics.tokens, ticks);
+        if (smooth) assert.ok(metrics.tokens >= ticks);
+        else assert.equal(metrics.tokens, ticks);
         assert.equal(metrics.intact, true);
         assert.equal(metrics.textEqual, true);
         assert.equal(metrics.swipe, true);
@@ -336,7 +493,7 @@ async function main() {
         assert.ok(metrics.readingDrift <= 5, `Lost reading position by ${metrics.readingDrift}px`);
         if (scroll === 'follow' || scroll === 'resume') assert.ok(Math.abs(metrics.bottom) <= 5, `Missed bottom by ${metrics.bottom}px`);
         else assert.ok(metrics.bottom >= 1100);
-        assert.ok(metrics.updates >= Math.min(20, ticks / 4) && metrics.maxGap < 250, 'Insufficient live updates');
+        assert.ok(metrics.updates >= Math.min(20, ticks / burst / 4) && metrics.maxGap < 250, 'Insufficient live updates');
         assert.ok(metrics.p95 <= 35 && metrics.stalls <= 3, `Dropped frames: p95=${metrics.p95}ms, stalls=${metrics.stalls}`);
     } finally {
         await browser?.close();
