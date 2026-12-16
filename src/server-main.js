@@ -55,6 +55,7 @@ import hostWhitelistMiddleware from './middleware/hostWhitelist.js';
 import userCssMiddleware from './middleware/userCss.js';
 import { getStartupAppearance, serializeStartupAppearance, startupAppearanceCacheMiddleware } from './startup-appearance.js';
 import { startupNvwaAdapter } from './startup-nvwa.js';
+import { startupMemoryAdapter } from './startup-memory.js';
 import { startupBackgroundCache, versionStartupBackground } from './startup-background.js';
 import { startupStatic } from './startup-static.js';
 import { startupModules } from './startup-modules.js';
@@ -274,6 +275,7 @@ if (useStartupPack) app.use(startupBackgroundCache(path.join(serverDirectory, 'p
 if (useStartupPack) app.use(staticStartup.serve);
 if (useStartupPack) app.use(coreModules.serve);
 if (useStartupPack) app.use(startupNvwaAdapter(path.join(serverDirectory, 'public', 'scripts', 'extensions', 'third-party'), !!getConfigValue('extensions.enabled', true, 'boolean')));
+if (useStartupPack && getConfigValue('extensions.enabled', true, 'boolean')) app.use(startupMemoryAdapter(path.join(serverDirectory, 'public', 'scripts', 'extensions', 'third-party')));
 if (useStartupPack) app.use(startupAppearanceCacheMiddleware);
 const webpackMiddleware = getWebpackServeMiddleware();
 app.use(webpackMiddleware);

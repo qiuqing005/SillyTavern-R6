@@ -11,7 +11,6 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 
 import yaml from 'yaml';
-import { sync as commandExistsSync } from 'command-exists';
 import _ from 'lodash';
 import yauzl from 'yauzl';
 import mime from 'mime-types';
@@ -144,19 +143,20 @@ export async function getVersion() {
         const require = createRequire(import.meta.url);
         const pkgJson = require(path.join(serverDirectory, './package.json'));
         pkgVersion = pkgJson.version;
-        if (commandExistsSync('git')) {
-            const git = simpleGit({ baseDir: serverDirectory });
-            gitRevision = await git.revparse(['--short', 'HEAD']);
-            gitBranch = await git.revparse(['--abbrev-ref', 'HEAD']);
-            commitDate = await git.show(['-s', '--format=%ci', gitRevision]);
-
-            const trackingBranch = await git.revparse(['--abbrev-ref', '@{u}']);
-
-            // Might fail, but exception is caught. Just don't run anything relevant after in this block...
-            const localLatest = await git.revparse(['HEAD']);
-            const remoteLatest = await git.revparse([trackingBranch]);
-            isLatest = localLatest === remoteLatest;
-        }
+        // Avoid a synchronous shell lookup on the request thread. A packaged server
+        // can have neither Git nor a repository, and an upstream is optional.
+        const git = simpleGit({ baseDir: serverDirectory });
+        const log = await git.raw(['log', '-1', '--no-show-signature', '--format=%h%n%ci%n%H', 'HEAD']);
+        const [revision, date, head] = log.trim().split(/\r?\n/);
+        if (!head || !revision || !date) throw new Error('Missing commit metadata');
+        gitRevision = revision;
+        commitDate = date;
+        const [branch, upstream] = await Promise.all([
+            git.revparse(['--abbrev-ref', 'HEAD']),
+            git.revparse(['--verify', '@{u}']).catch(() => null),
+        ]);
+        gitBranch = branch;
+        if (upstream) isLatest = head === upstream.trim();
     } catch {
         // suppress exception
     }

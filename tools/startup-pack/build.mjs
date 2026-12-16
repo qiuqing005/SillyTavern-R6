@@ -100,7 +100,7 @@ function renderIndex(html, startupCss, templateJson, headScript, inputScript, gl
 
     insert($('html').get(0).sourceCodeLocation.startTag.endOffset - 1, ' data-startup-styles-loading data-startup-appearance-loading');
     insert($('meta[name="viewport"]').get(0).sourceCodeLocation.endOffset, `
-    <meta name="st-startup-release" content="startup-20261215-r63">
+    <meta name="st-startup-release" content="startup-20261216-r64">
     <!--st-account-appearance-->
     <script>${headScript}</script>
     <!--st-core-preload-->

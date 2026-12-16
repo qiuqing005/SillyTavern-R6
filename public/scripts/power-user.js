@@ -131,6 +131,7 @@ export const power_user = {
     },
     markdown_escape_strings: '',
     chat_truncation: 100,
+    progressive_startup_history: false,
     streaming_fps: 30,
     smooth_streaming: false,
     smooth_streaming_no_think: false,
@@ -1733,6 +1734,7 @@ export async function loadPowerUserSettings(settings, data) {
 
     $('#chat_truncation').val(power_user.chat_truncation);
     $('#chat_truncation_counter').val(power_user.chat_truncation);
+    $('#progressive_startup_history').prop('checked', power_user.progressive_startup_history === true);
 
     $('#streaming_fps').val(power_user.streaming_fps);
     $('#streaming_fps_counter').val(power_user.streaming_fps);
@@ -3387,6 +3389,11 @@ jQuery(() => {
     $('#chat_truncation').on('input', function () {
         power_user.chat_truncation = Number($('#chat_truncation').val());
         $('#chat_truncation_counter').val(power_user.chat_truncation);
+        saveSettingsDebounced();
+    });
+
+    $('#progressive_startup_history').on('input', function () {
+        power_user.progressive_startup_history = this.checked;
         saveSettingsDebounced();
     });
 

@@ -8,6 +8,7 @@ import { invalidateThumbnail } from './thumbnails.js';
 import { thumbnailDimensions, readMetadataIndex, renameMetadata, removeMetadata, getOrGenerateMetadataBatch } from './image-metadata.js';
 import { getImages } from '../util.js';
 import { getFileNameValidationFunction } from '../middleware/validateFileName.js';
+import { getBackgroundAnimationFlags } from './background-index.js';
 
 export const router = express.Router();
 
@@ -16,17 +17,13 @@ router.post('/all', async function (request, response) {
         const images = getImages(request.user.directories.backgrounds);
         const config = { width: thumbnailDimensions.bg[0], height: thumbnailDimensions.bg[1] };
 
-        // Get metadata for all images to provide isAnimated flag to client
-        const relativePaths = images.map(img => path.join('backgrounds', img));
-        const { results: metadataMap } = await getOrGenerateMetadataBatch(request.user.directories.root, relativePaths, 'bg');
+        const animationFlags = await getBackgroundAnimationFlags(request.user.directories.root, images);
 
         // Build response with metadata for each image
-        const imagesWithMetadata = images.map(img => {
-            const relativePath = path.join('backgrounds', img);
-            const metadata = metadataMap[relativePath];
+        const imagesWithMetadata = images.map((img, i) => {
             return {
                 filename: img,
-                isAnimated: metadata?.isAnimated ?? false,
+                isAnimated: animationFlags[i],
             };
         });
 

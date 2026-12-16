@@ -5,7 +5,7 @@ module.exports = function nvwaBundleLoader(source) {
         const assetHashes = this.getOptions().assetHashes;
         if (this.resourcePath.endsWith('index.js')) {
             const { adaptNvwaEntry } = await import('../../src/startup-nvwa.js');
-            text = adaptNvwaEntry(Buffer.from(text));
+            text = adaptNvwaEntry(Buffer.from(text), true);
             if (!text) throw new Error('NVWA entry does not match the verified source');
         }
         if (this.resourcePath.endsWith('glass-reflections.js')) {

@@ -1,4 +1,5 @@
 import { localforage } from '../lib.js';
+import { createTokenizerBatcher } from './tokenizer-batch.js';
 import { characters, event_types, eventSource, main_api, nai_settings, online_status, this_chid } from '../script.js';
 import { power_user, registerDebugFunction } from './power-user.js';
 import { chat_completion_sources, model_list, oai_settings } from './openai.js';
@@ -837,6 +838,17 @@ export function countTokensOpenAI(messages, full = false) {
     return token_count;
 }
 
+const requestOpenAITokenCount = (url, data, timeout) => Promise.resolve(jQuery.ajax({
+    async: true,
+    type: 'POST',
+    url,
+    data,
+    timeout,
+    dataType: 'json',
+    contentType: 'application/json',
+}));
+const requestBatchedOpenAITokenCount = createTokenizerBatcher(requestOpenAITokenCount);
+
 /**
  * Returns the token count for a message using the OpenAI tokenizer.
  * @param {object[]|object} messages
@@ -867,14 +879,10 @@ export async function countTokensOpenAIAsync(messages, full = false) {
         if (typeof cachedCount === 'number') {
             token_count += cachedCount;
         } else {
-            const data = await jQuery.ajax({
-                async: true,
-                type: 'POST', //
-                url: tokenizerEndpoint,
-                data: JSON.stringify([message]),
-                dataType: 'json',
-                contentType: 'application/json',
-            });
+            const body = JSON.stringify([message]);
+            const data = window.stAccountStartup
+                ? await requestBatchedOpenAITokenCount(tokenizerEndpoint, body, cacheObject, !window.stAccountStartup.complete)
+                : await requestOpenAITokenCount(tokenizerEndpoint, body);
 
             token_count += Number(data.token_count);
             cacheObject[cacheKey] = Number(data.token_count);

@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import { getStartupAppearance, serializeStartupAppearance, startupAppearanceCacheMiddleware } from '../src/startup-appearance.js';
-import { adaptNvwaEntry, isSupportedNvwa, startupNvwaAdapter } from '../src/startup-nvwa.js';
+import { adaptGlassSurface, adaptNvwaEntry, isSupportedNvwa, startupNvwaAdapter } from '../src/startup-nvwa.js';
 
 test('startup appearance follows current account and installed extension assets', async t => {
     const root = await fs.mkdtemp(path.join(process.cwd(), 'startup-appearance-test-'));
@@ -81,6 +81,17 @@ test('the adapter only changes the exact verified NVWA entry', async t => {
     try { source = await fs.readFile(sourcePath); } catch { t.skip('verified NVWA source is not present'); return; }
     const adapted = adaptNvwaEntry(source);
     assert.ok(adapted);
+    const bundled = adaptNvwaEntry(source, true);
+    assert.ok(bundled && !bundled.includes('?st-glass='));
+    for (const file of ['ball-glass.js', 'glass-reflections.js', 'liquid-glass-web.js', 'glass2.js']) {
+        assert.ok(adapted.includes(`./${file}?st-glass=`));
+        const original = await fs.readFile(path.join(path.dirname(sourcePath), file));
+        const module = adaptGlassSurface(file, original);
+        assert.ok(module && module !== original.toString());
+        assert.equal(adaptGlassSurface(file, Buffer.concat([original, Buffer.from(' ')])), null);
+        const result = spawnSync(process.execPath, ['--check', '--input-type=module'], { input: module, encoding: 'utf8', windowsHide: true });
+        assert.equal(result.status, 0, result.stderr);
+    }
     assert.ok(adapted.includes('const ctx = window.stNvwaTakeover.context;'));
     assert.ok(adapted.includes('window.stNvwaTakeover.entryStarted = true;'));
     assert.ok(adapted.includes('window.stNvwaTakeover.defer(() => buildPanel());'));

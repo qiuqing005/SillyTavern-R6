@@ -24,3 +24,17 @@ html[data-startup-appearance-loading] :is(#top-bar, #top-settings-holder, #sheld
 #send_form:where([data-startup-inert] *) #send_textarea {
     opacity: 0.7;
 }
+
+@supports (contain-intrinsic-block-size: auto 1px) and selector(:has(*)) {
+    html.ilg body:not(.documentstyle) #chat[data-st-history-layout]:not([data-require-full-history], .bai-bai-toolkit-long-chat-render-optimized, .bai-bai-toolkit-long-chat-bottom-anchored)
+        > .mes:nth-last-child(n+7):has(.mes_text):not(.last_mes, .smallSysMes, .ilg-content-overlay, .ilg-card-renderer, [is_system="true"], .toolCall, [data-st-inline-event]):not(:has(
+            .mes_text :not(p, br, q, em, i, b, strong, s, del, u, a, ul, ol, li, blockquote, h1, h2, h3, h4, h5, h6, hr, code, pre, span),
+            .mes_text:not([class="mes_text"]), .mes_text:is([style], [id], [role], [contenteditable]),
+            .mes_text :is([style], [id], [role], [contenteditable]),
+            .mes_text [class]:not([class="ilg-prose"], [class="ilg-indentable"], [class="ilg-type-prose"],
+                [class="ilg-prose ilg-type-prose"], [class="ilg-prose ilg-indentable"], [class="ilg-prose ilg-type-prose ilg-indentable"]),
+            .mes_media_wrapper > *, .mes_file_wrapper > *, .edit_textarea, iframe, audio, video, object, embed, script, style, canvas, [popover], details[open])) {
+        content-visibility: auto;
+        contain-intrinsic-block-size: auto 12em;
+    }
+}

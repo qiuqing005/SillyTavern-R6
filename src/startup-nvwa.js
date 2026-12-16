@@ -13,6 +13,45 @@ const publishedDirectory = fileURLToPath(new URL('../dist/startup-pack/nvwa/', i
 const artifactMapping = fileURLToPath(new URL('../tools/startup-pack/nvwa-artifacts.json', import.meta.url));
 const prefix = entryUrl.slice(0, entryUrl.lastIndexOf('/') + 1);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const glassSources = new Map([
+    ['ball-glass.js', 'f629793b388911d9b8bb06b2a0db0bf7bd64232fba4a7f967623c14884675536'],
+    ['glass-reflections.js', '06937a7090fa3540f6027ba5e21cb1951ffdaee771276529f255eac29accdf3c'],
+    ['liquid-glass-web.js', '2efbff0a4afb85c9cb96be14f22df2e8f09d8bcca97fd9a500af992a11813c63'],
+    ['glass2.js', 'b59e1606e9b6b1093cfc7eeac082b8a6ba2d47ea02c5428324896a8942b9eec1'],
+]);
+
+// The extension already has a worker queue with a synchronous fallback. Let it
+// handle the first frame too, only for the exact modules we reviewed.
+export function adaptGlassSurface(file, bytes) {
+    if (!bytes || glassSources.get(file) !== digest(bytes)) return null;
+    const edits = {
+        'ball-glass.js': [
+            ['{ workerFactory, computeSync,', '{ workerFactory, deferStartup: true, computeSync,'],
+        ],
+        'glass-reflections.js': [
+            ['if(overlay&&width*height>=16000){', `if(window.stAccountStartup?.complete === false || ((overlay || el.matches('.mes.last_mes')) && width*height>=16000)){`],
+            ['if (wanted.get(el) === key && el.style.getPropertyValue', `if (!visible && jobs.get(key)?.clients.has(el)) release(el);
+        if (wanted.get(el) === key && el.style.getPropertyValue`],
+        ],
+        'liquid-glass-web.js': [
+            ['!map && item.web?.value && item.web.filter.isConnected && preparation.request',
+                `!map && ((item.web?.value && item.web.filter.isConnected) ||
+                        (!options.sourcePlane && window.stAccountStartup?.complete === false)) && preparation.request`],
+            ["el.style.setProperty('--ilg-web-tint', item.web.tint);", "el.style.setProperty('--ilg-web-tint', item.web?.tint ?? recipe.tint);"],
+            ['if (!present(el, options, item.web.value))', 'if (!item.web?.value || !item.web.filter.isConnected || !present(el, options, item.web.value))'],
+        ],
+        'glass2.js': [
+            ["dc.getContext('2d'), nctx = nc?.getContext('2d')",
+                "dc.getContext('2d', { willReadFrequently: true }), nctx = nc?.getContext('2d', { willReadFrequently: true })"],
+        ],
+    }[file];
+    let source = bytes.toString('utf8');
+    for (const [before, after] of edits) {
+        if (source.split(before).length !== 2) return null;
+        source = source.replace(before, after);
+    }
+    return source;
+}
 
 export async function getNvwaPublishedAssets() {
     try {
@@ -34,9 +73,18 @@ export async function getNvwaPublishedAssets() {
     }
 }
 
-export function adaptNvwaEntry(bytes) {
+export function adaptNvwaEntry(bytes, bundled = false) {
     if (createHash('sha256').update(bytes).digest('hex') !== NVWA_ENTRY_SHA256) return null;
     let source = bytes.toString('utf8');
+    if (!bundled) {
+        for (const [file, hash] of glassSources) {
+            source = source.replace(`'./${file}'`, `'./${file}?st-glass=${hash}'`);
+        }
+        // Never seed the theme's own offscreen height cache with our estimate.
+        const resize = 'messageRendering.resize(e.target, e.contentRect.height, e.contentRect.width);';
+        if (source.split(resize).length !== 2) return null;
+        source = source.replace(resize, `if (!chatEl.hasAttribute('data-st-history-layout')) ${resize}`);
+    }
     const edits = [
         ["window.__ilgLoaded = new URL('.', import.meta.url).pathname;", "window.stNvwaTakeover.entryStarted = true;\nwindow.__ilgLoaded = new URL('.', import.meta.url).pathname;"],
         ['const ctx = SillyTavern.getContext();', 'const ctx = window.stNvwaTakeover.context;'],
@@ -119,8 +167,16 @@ export function startupNvwaAdapter(globalDirectory, enabled) {
         if (!/^[\w-]+(?:\/[\w-]+)*\.(?:js|css)$/.test(relative)) return next();
         const expected = request.query?.['st-startup-sha256'];
         const contentHash = request.query?.['st-content-sha256'];
+        const glassHash = request.query?.['st-glass'];
         try {
             const source = await findNvwaFile(globalDirectory, request.user.directories.extensions, relative);
+            if (glassHash) {
+                if (contentHash || expected || glassSources.get(relative) !== glassHash) return response.sendStatus(409);
+                const adapted = adaptGlassSurface(relative, source);
+                if (!adapted) return response.sendStatus(409);
+                response.set('Cache-Control', 'private, no-cache');
+                return response.type('application/javascript').send(adapted);
+            }
             if (contentHash) {
                 if (!source || typeof contentHash !== 'string' || contentHash !== digest(source)) return response.sendStatus(409);
                 response.set('Cache-Control', 'private, max-age=31536000, immutable');
@@ -142,7 +198,7 @@ export function startupNvwaAdapter(globalDirectory, enabled) {
             return response.type('application/javascript').send(adapted);
         } catch (error) {
             console.error('Unable to adapt NVWA startup entry:', error);
-            if (request.query?.['st-startup-sha256'] || contentHash) return response.sendStatus(409);
+            if (expected || contentHash || glassHash) return response.sendStatus(409);
             return next();
         }
     };

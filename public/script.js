@@ -41,6 +41,9 @@ import {
     getWorldInfoSettings,
     setWorldInfoSettings,
     world_names,
+    loadWorldInfo,
+    selected_world_info,
+    METADATA_KEY as worldInfoKey,
     importEmbeddedWorldInfo,
     checkEmbeddedWorld,
     setWorldInfoButtonClass,
@@ -292,7 +295,7 @@ import { onboardingExperimentalMacroEngine } from './scripts/macros/engine/Macro
 import { compressRequest, setRequestCompressionConfig } from './scripts/request-compression.js';
 import { canJumpToSwipeForMessage, canOpenSwipePickerForMessage, initSwipePicker } from './scripts/swipe-picker.js';
 import { needsFullCatalog, takeStartupRequests } from './scripts/startup-requests.js';
-import { finishPanels, startChatReads } from './scripts/startup-tasks.js';
+import { finishPanels, requiresTemplateHistory, startChatReads, startupHistoryPlan, startupPageSize, watchHistoryHandlers } from './scripts/startup-tasks.js';
 import { SettingsSaveGuard } from './scripts/settings-save-guard.js';
 
 // API OBJECT FOR EXTERNAL WIRING
@@ -827,12 +830,13 @@ async function firstLoadInit() {
     addDebugFunctions();
     // Character selection can trigger a preset change and async CHAT_CHANGED listeners.
     const chatLoad = await initialChat;
+    const restoredLayout = finishHistoryLayout();
     if (chatLoad?.error) throw chatLoad.error;
     await waitForStartupPreset();
     performance.mark('st:chat');
     await eventSource.emit(event_types.APP_INITIALIZED);
     await initLoaderHandle?.hide();
-    await fixViewport();
+    await fixViewport(restoredLayout);
     await eventSource.emit(event_types.APP_READY);
     await waitForStartupPreset();
     if (startupStatus) {
@@ -848,7 +852,17 @@ async function firstLoadInit() {
     void finishPanels().then(() => performance.mark('st:panels'));
 }
 
-async function fixViewport() {
+async function fixViewport(restoredLayout) {
+    if (restoredLayout) {
+        const bounds = document.body.getBoundingClientRect();
+        const viewport = window.visualViewport;
+        if (viewport?.scale === 1 && !bounds.x && !bounds.y && !viewport.offsetTop && !viewport.offsetLeft
+            && Math.abs(bounds.width - viewport.width) < 1 && Math.abs(bounds.height - viewport.height) < 1) {
+            // Restoring the message layout already forced a full viewport measurement.
+            await delay(1);
+            return;
+        }
+    }
     document.body.style.position = 'absolute';
     await delay(1);
     document.body.style.position = '';
@@ -1489,7 +1503,68 @@ export async function replaceCurrentChat() {
     }
 }
 
+let startupHistory = null;
+let readingAdjustment;
+let stopWatchingHistory;
+
+function clearHistoryLayout() {
+    stopWatchingHistory?.();
+    stopWatchingHistory = null;
+    chatElement[0].removeAttribute('data-st-history-layout');
+}
+
+// Let the browser skip layout of distant plain messages while extensions
+// update them. Restore normal geometry before announcing application readiness.
+function finishHistoryLayout() {
+    const element = chatElement[0];
+    if (!stopWatchingHistory) return false;
+    const atBottom = element.scrollHeight - element.clientHeight - element.scrollTop <= 8;
+    clearHistoryLayout();
+    if (atBottom) scrollChatToBottom();
+    return atBottom;
+}
+
+// Theme observers can resize the prepended rows after the initial layout. Stop on user scroll.
+function keepReadingPosition(anchor, top, rows) {
+    const element = chatElement[0];
+    const controller = readingAdjustment = new AbortController();
+    const stop = () => controller.abort();
+    for (const name of ['wheel', 'touchmove', 'pointerdown', 'keydown']) {
+        window.addEventListener(name, stop, { capture: true, passive: true, signal: controller.signal });
+    }
+    function restore() {
+        if (controller.signal.aborted || anchor.parentElement !== element) return stop();
+        const shift = anchor.getBoundingClientRect().top - top;
+        if (Math.abs(shift) > 0.5) element.scrollTop += shift;
+    }
+    // Theme mutations can settle a frame after the browser has anchored a different row.
+    let frame, remaining;
+    function followLayout() {
+        frame = null;
+        restore();
+        if (!controller.signal.aborted && --remaining > 0) frame = requestAnimationFrame(followLayout);
+    }
+    function realign() {
+        restore();
+        remaining = 3;
+        if (!controller.signal.aborted && !frame) frame = requestAnimationFrame(followLayout);
+    }
+    const observer = new ResizeObserver(realign);
+    for (const row of rows) observer.observe(row[0]);
+    element.addEventListener('load', realign, { capture: true, signal: controller.signal });
+    element.addEventListener('loadedmetadata', realign, { capture: true, signal: controller.signal });
+    const timer = setTimeout(stop, 5000);
+    controller.signal.addEventListener('abort', () => {
+        clearTimeout(timer);
+        cancelAnimationFrame(frame);
+        observer.disconnect();
+        if (controller === readingAdjustment) readingAdjustment = null;
+    }, { once: true });
+    realign();
+}
+
 export async function showMoreMessages(messagesToLoad = null) {
+    readingAdjustment?.abort();
     const firstDisplayedMesId = chatElement.children('.mes').first().attr('mesid');
     let messageId = Number(firstDisplayedMesId);
     let count = messagesToLoad || power_user.chat_truncation || Number.MAX_SAFE_INTEGER;
@@ -1504,6 +1579,9 @@ export async function showMoreMessages(messagesToLoad = null) {
     const prevHeight = chatElement.prop('scrollHeight');
     const showMoreButton = $('#show_more_messages');
     const isButtonInView = isElementInViewport(showMoreButton[0]);
+    const paging = startupHistory && startupHistory.button === showMoreButton[0] ? startupHistory : null;
+    const anchor = paging && chatElement.children('.mes')[0];
+    const anchorTop = anchor?.getBoundingClientRect().top;
 
     const firstId = clamp(messageId - count, 0, Infinity);
     const messageElements = [];
@@ -1524,22 +1602,63 @@ export async function showMoreMessages(messagesToLoad = null) {
         showMoreButton.remove();
     }
 
-    if (isButtonInView) {
+    if (!paging && isButtonInView) {
         const newHeight = chatElement.prop('scrollHeight');
         chatElement.scrollTop(newHeight - prevHeight);
     }
 
     applyStylePins();
+    if (paging) {
+        applyCharacterTagsToMessageDivs({ mesIds: lodash.range(firstId, messageId) });
+        updateEditArrowClasses();
+        if (anchor) keepReadingPosition(anchor, anchorTop, messageElements);
+        if (firstId <= paging.first) startupHistory = null;
+    }
     await eventSource.emit(event_types.MORE_MESSAGES_LOADED);
 }
 
-export async function printMessages() {
-    let startIndex = 0;
-    let count = power_user.chat_truncation || Number.MAX_SAFE_INTEGER;
+function loadStartupHistory(element, atBottom) {
+    const page = startupHistory;
+    if (!page || !page.button.isConnected || !power_user.progressive_startup_history) return;
+    const movingUp = element.scrollTop < page.top;
+    page.top = element.scrollTop;
+    if (!movingUp || atBottom || page.top > 80 || page.loading || chatReadBlocked || !window.stAccountStartup?.complete) return;
+    const remaining = Number(chatElement.children('.mes').first().attr('mesid')) - page.first;
+    if (!(remaining > 0)) return;
+    page.loading = true;
+    void showMoreMessages(Math.min(remaining, startupPageSize))
+        .catch(error => console.error('Could not load earlier messages', error))
+        .finally(() => { page.loading = false; });
+}
 
-    if (chat.length > count) {
-        startIndex = chat.length - count;
+export async function printMessages() {
+    startupHistory = null;
+    if (stopWatchingHistory) clearHistoryLayout();
+    const restoring = window.stAccountStartup?.complete === false && !chatElement[0].hasAttribute('data-require-full-history');
+    const page = startupHistoryPlan(chat.length, power_user, restoring, window.EjsTemplate ? chat : null);
+    if (page.startIndex > page.first && window.EjsTemplate) {
+        const version = chatReadVersion;
+        const fileName = getCharaFilename(this_chid);
+        const extra = world_info.charLore?.find(item => item.name === fileName)?.extraBooks;
+        const books = [...selected_world_info, chat_metadata[worldInfoKey], power_user.persona_description_lorebook,
+            characters[this_chid]?.data?.extensions?.world, ...(Array.isArray(extra) ? extra : [])];
+        const full = selected_group || await requiresTemplateHistory(books, loadWorldInfo);
+        if (version !== chatReadVersion) return;
+        if (full || chatElement[0].hasAttribute('data-require-full-history')) page.startIndex = page.first;
+    }
+    const { first, startIndex } = page;
+    if (restoring && chat.length - startIndex > 60 && power_user.auto_load_chat
+        && power_user.auto_scroll_chat_to_bottom && !power_user.waifuMode
+        && !document.body.classList.contains('documentstyle') && window.stNvwaTakeover?.entryStarted
+        && !window.stAccountStartup?.profile?.extension?.startupModule) {
+        stopWatchingHistory = watchHistoryHandlers(chatElement[0]);
+        chatElement[0].setAttribute('data-st-history-layout', '');
+    }
+    if (startIndex > 0) {
         chatElement.append('<div id="show_more_messages">Show more messages</div>');
+        if (startIndex > first) {
+            startupHistory = { first, top: 0, loading: false, button: document.getElementById('show_more_messages') };
+        }
     }
 
     await redisplayChat({ startIndex, fade: false });
@@ -1620,8 +1739,8 @@ export function scrollOnMediaLoad() {
             return;
         }
         mediaLoaded++;
-        if (mediaLoaded === media.length) {
-            scrollChatToBottom({ waitForFrame: true });
+        if (mediaLoaded === media.length && !readingAdjustment) {
+            scrollChatToBottom({ waitForFrame: true, followStream: power_user.progressive_startup_history === true });
         }
     }
 }
@@ -1643,6 +1762,9 @@ export function cancelDebouncedChatSave() {
  * @param {boolean} [options.clearData=false] Optionally clear the chat array's contents.
  */
 export async function clearChat({ clearData = false } = {}) {
+    startupHistory = null;
+    clearHistoryLayout();
+    readingAdjustment?.abort();
     if (clearData) {
         chatReadVersion++;
         blockChatRead(true);
@@ -11381,6 +11503,7 @@ jQuery(async function () {
         if (!scrollLock && !scrollIsAtBottom && !followed) {
             scrollLock = true;
         }
+        if (startupHistory) loadStartupHistory(chatElementScroll, scrollIsAtBottom);
     };
     chatElementScroll.addEventListener('scroll', chatScrollHandler, { passive: true });
 

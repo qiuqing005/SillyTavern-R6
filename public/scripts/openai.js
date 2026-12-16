@@ -971,7 +971,7 @@ async function populationInjectionPrompts(prompts, messages) {
  * @param type
  * @param cyclePrompt
  */
-async function populateChatHistory(messages, prompts, chatCompletion, type = null, cyclePrompt = null) {
+async function populateChatHistory(messages, prompts, chatCompletion, type = null, cyclePrompt = null, dryRun = false) {
     if (!prompts.has('chatHistory')) {
         return;
     }
@@ -1036,6 +1036,15 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
     // Insert chat messages as long as there is budget available
     const chatPool = [...messages].reverse();
     for (let index = 0; index < chatPool.length; index++) {
+        // Warm only the count cache for a bounded preview window. The loop still prepares
+        // macros, checks the exact prepared text and applies the token budget in order.
+        if (dryRun && window.stAccountStartup && index % 32 === 0) {
+            const plain = chatPool.slice(index, index + 32).filter(m => m?.role && typeof m.content === 'string'
+                && m.content.length > 0 && m.content.length <= 8192 && !m.content.includes('{{') && !m.media?.length && !m.invocations);
+            if (plain.length > 1) {
+                await Promise.allSettled(plain.map(({ role, content }) => countTokensOpenAIAsync({ role, content }, true)));
+            }
+        }
         const chatPrompt = chatPool[index];
 
         // We do not want to mutate the prompt
@@ -1271,7 +1280,7 @@ export function getPromptRole(role) {
  * @param {object[]} options.messageExamples - Array containing all message examples.
  * @returns {Promise<void>}
  */
-async function populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, messages, messageExamples }) {
+async function populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, messages, messageExamples, dryRun }) {
     // Helper function for preparing a prompt, that already exists within the prompt collection, for completion
     const addToChatCompletion = async (source, target = null) => {
         // We need the prompts array to determine a position for the source.
@@ -1425,9 +1434,9 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
     // Decide whether dialogue examples should always be added
     if (power_user.pin_examples) {
         await populateDialogueExamples(prompts, chatCompletion, messageExamples);
-        await populateChatHistory(messages, prompts, chatCompletion, type, cyclePrompt);
+        await populateChatHistory(messages, prompts, chatCompletion, type, cyclePrompt, dryRun);
     } else {
-        await populateChatHistory(messages, prompts, chatCompletion, type, cyclePrompt);
+        await populateChatHistory(messages, prompts, chatCompletion, type, cyclePrompt, dryRun);
         await populateDialogueExamples(prompts, chatCompletion, messageExamples);
     }
 
@@ -1673,7 +1682,7 @@ export async function prepareOpenAIMessages({
         });
 
         // Fill the chat completion with as much context as the budget allows
-        await populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, messages, messageExamples });
+        await populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, messages, messageExamples, dryRun });
     } catch (error) {
         if (error instanceof TokenBudgetExceededError) {
             toastr.error(t`Mandatory prompts exceed the context size.`);

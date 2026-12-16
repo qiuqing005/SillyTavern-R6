@@ -618,6 +618,16 @@ const extensionStartupAssets = new Map([
     ['vectors', ['webllm.js', 'settings.html']],
 ]);
 
+// Static import hints for known versions only. No extension is evaluated early.
+const startupImports = new Map([
+    ['third-party/ST-Prompt-Template', ['1.15.2.1', 'dist/index.js', ['libs/faker.mjs', 'libs/buffer.mjs']]],
+    ['third-party/JS-Slash-Runner', ['4.8.2', 'dist/index.js', ['lib/jsoneditor.js']]],
+    ['third-party/st-chatu8', ['1.0.5', 'index.js', ['utils/sd.js', 'utils/novelai.js', 'utils/config.js', 'utils/ui_utils.js',
+        'utils/comfyui.js', 'utils/ui.js', 'utils/utils.js', 'utils/database.js', 'utils/iframe.js']]],
+    ['third-party/ST-Amily2-Chat-Optimisation', ['1.6.3', 'index.js', ['ui/drawer.js', 'MiZheSi/index.js', 'PresetSettings/index.js',
+        'PreOptimizationViewer/index.js', 'WorldEditor/WorldEditor.js', 'core/events.js', 'core/commands.js', 'core/summarizer.js']]],
+]);
+
 /**
  * Hints the browser to fetch assets without executing scripts or applying styles.
  * @param {[string, object][]} extensions Installed manifests in activation order
@@ -664,6 +674,10 @@ function preloadExtensionAssets(extensions, names, clientVersion) {
         }
         if (typeof manifest.css === 'string' && manifest.css) {
             addLink(links, prefix + manifest.css, 'style');
+        }
+        const hints = startupImports.get(name);
+        if (hints && manifest.version === hints[0] && manifest.js === hints[1] && !navigator.connection?.saveData) {
+            for (const file of hints[2]) addLink(startupLinks, prefix + file, 'module');
         }
         for (const file of extensionStartupAssets.get(name) ?? []) {
             const kind = file.endsWith('.js') ? 'module' : file.endsWith('.css') ? 'style' : 'fetch';

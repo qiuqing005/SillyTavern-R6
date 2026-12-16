@@ -911,6 +911,7 @@
     "Custom CSS": "自定义 CSS",
     "Chat/Message Handling": "聊天/消息处理",
     "# Messages to Load": "要加载 # 条消息",
+    "Progressive chat restore (30 messages at a time)": "渐进恢复聊天记录（每次 30 条）",
     "The number of chat history messages to load before pagination.": "分页前要加载的聊天历史消息数。",
     "(0 = All)": "（“0”为全部）",
     "Streaming FPS": "流式传输帧速率",
