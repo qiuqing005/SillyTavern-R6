@@ -6,6 +6,7 @@ import sanitize from 'sanitize-filename';
 import _ from 'lodash';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import { tryParse } from '../util.js';
+import { chatEngine, loadChatCore, useChatCore } from '../chat-engine.js';
 
 /**
  * Reads a World Info file and returns its contents
@@ -43,11 +44,13 @@ router.post('/list', async (request, response) => {
             .filter((file) => file.isFile() && path.extname(file.name).toLowerCase() === '.json')
             .sort((a, b) => a.name.localeCompare(b.name));
 
+        const core = jsonFiles.length && (chatEngine === 'auto' || chatEngine === 'rust') ? await loadChatCore() : null;
         for (const file of jsonFiles) {
             try {
                 const filePath = path.join(request.user.directories.worlds, file.name);
-                const fileContents = await fs.promises.readFile(filePath, 'utf8');
-                const fileContentsParsed = tryParse(fileContents) || {};
+                const fileContents = await fs.promises.readFile(filePath, core ? null : 'utf8');
+                const metadata = core && useChatCore('world', fileContents.length) ? core.world(fileContents) : null;
+                const fileContentsParsed = metadata || tryParse(fileContents.toString('utf8')) || {};
                 const fileExtensions = fileContentsParsed?.extensions || {};
                 const fileNameWithoutExt = path.parse(file.name).name;
                 const fileData = {

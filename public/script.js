@@ -193,7 +193,7 @@ import {
 } from './scripts/utils.js';
 import { debounce_timeout, GENERATION_TYPE_TRIGGERS, IGNORE_SYMBOL, inject_ids, MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE, OVERSWIPE_BEHAVIOR, SCROLL_BEHAVIOR, SWIPE_DIRECTION, SWIPE_SOURCE, SWIPE_STATE } from './scripts/constants.js';
 
-import { cancelDebouncedMetadataSave, doDailyExtensionUpdatesCheck, extension_settings, initExtensions, loadExtensionSettings, runGenerationInterceptors } from './scripts/extensions.js';
+import { allowsChatPreview, cancelDebouncedMetadataSave, doDailyExtensionUpdatesCheck, extension_settings, initExtensions, loadExtensionSettings, runGenerationInterceptors } from './scripts/extensions.js';
 import { COMMENT_NAME_DEFAULT, CONNECT_API_MAP, executeSlashCommandsOnChatInput, initDefaultSlashCommands, initSlashCommandAutoComplete, isExecutingCommandsFromChatInput, pauseScriptExecution, stopScriptExecution, UNIQUE_APIS } from './scripts/slash-commands.js';
 import { initMacroAutoComplete } from './scripts/autocomplete/MacroAutoComplete.js';
 import {
@@ -224,7 +224,7 @@ import { markdownExclusionExt } from './scripts/showdown-exclusion.js';
 import { markdownUnderscoreExt } from './scripts/showdown-underscore.js';
 import { NOTE_MODULE_NAME, initAuthorsNote, metadata_keys, setFloatingPrompt, shouldWIAddPrompt } from './scripts/authors-note.js';
 import { registerPromptManagerMigration } from './scripts/PromptManager.js';
-import { getRegexedString, regex_placement } from './scripts/extensions/regex/engine.js';
+import { getRegexedString, getRegexScripts, regex_placement } from './scripts/extensions/regex/engine.js';
 import { initLogprobs, saveLogprobsForActiveMessage } from './scripts/logprobs.js';
 import { FILTER_STATES, FILTER_TYPES, FilterHelper, isFilterState } from './scripts/filters.js';
 import { getCfgPrompt, getGuidanceScale, initCfg } from './scripts/cfg-scale.js';
@@ -289,6 +289,7 @@ import { SimpleMutex } from './scripts/util/SimpleMutex.js';
 import { AudioPlayer } from './scripts/audio-player.js';
 import { MacroEnvBuilder } from './scripts/macros/engine/MacroEnvBuilder.js';
 import { MessageFormatter } from './scripts/message-formatter.js';
+import { chatRevision, readChatWindow } from './scripts/chat-window.js';
 import { MacroEngine } from './scripts/macros/engine/MacroEngine.js';
 import { addChatBackupsBrowser } from './scripts/chat-backups.js';
 import { onboardingExperimentalMacroEngine } from './scripts/macros/engine/MacroDiagnostics.js';
@@ -556,6 +557,8 @@ export function getCurrentChatId() {
 
 // Do not let a failed or superseded read authorize writing an empty chat to its target.
 let chatReadVersion = 0;
+let chatReadController;
+let activeRevision;
 export let chatReadBlocked = false;
 
 function blockChatRead(blocked) {
@@ -564,10 +567,20 @@ function blockChatRead(blocked) {
     if (window.stAccountStartup?.complete) document.documentElement.dataset.stSendReady = String(!blocked);
 }
 
+function invalidateChatRead() {
+    chatReadVersion++;
+    chatReadController?.abort();
+    chatReadController = null;
+    activeRevision = null;
+}
+
 export function beginChatRead() {
-    const version = ++chatReadVersion;
+    invalidateChatRead();
+    const version = chatReadVersion;
+    chatReadController = new AbortController();
     blockChatRead(true);
     return {
+        signal: chatReadController.signal,
         current: () => version === chatReadVersion,
         ready() {
             if (version === chatReadVersion) blockChatRead(false);
@@ -1766,7 +1779,7 @@ export async function clearChat({ clearData = false } = {}) {
     clearHistoryLayout();
     readingAdjustment?.abort();
     if (clearData) {
-        chatReadVersion++;
+        invalidateChatRead();
         blockChatRead(true);
     }
     cancelDebouncedChatSave();
@@ -2811,7 +2824,7 @@ export function addOneMessage(mes, { type = undefined, insertAfter = null, scrol
  * @param {SCROLL_BEHAVIOR} [options.adjustMediaScroll=SCROLL_BEHAVIOR.NONE] Scroll behavior option passed to appendMediaToMessage.
  * @returns {JQuery<HTMLElement>} Rendered HTMLElement.
  */
-export function updateMessageElement(mes, { messageId = chat.length - 1, messageElement = messageTemplate.clone(), adjustMediaScroll = SCROLL_BEHAVIOR.NONE } = {}) {
+export function updateMessageElement(mes, { messageId = chat.length - 1, messageElement = messageTemplate.clone(), adjustMediaScroll = SCROLL_BEHAVIOR.NONE, preview = false } = {}) {
     let avatarImg = getThumbnailUrl('persona', user_avatar);
 
     //for non-user messages
@@ -2835,7 +2848,7 @@ export function updateMessageElement(mes, { messageId = chat.length - 1, message
     }
     const momentDate = timestampToMoment(mes.send_date);
     const timestamp = momentDate.isValid() ? momentDate.format('LL LT') : '';
-    const messageHTML = getMessageTextHTML(mes, { messageId });
+    const messageHTML = preview ? null : getMessageTextHTML(mes, { messageId });
     const bookmarkLink = mes?.extra?.bookmark_link;
     const tokenCount = mes.extra?.token_count;
     const { timerValue, timerTitle } = formatGenerationTimer(mes.gen_started, mes.gen_finished, mes.extra?.token_count, mes.extra?.reasoning_duration, mes.extra?.time_to_first_token);
@@ -2857,6 +2870,12 @@ export function updateMessageElement(mes, { messageId = chat.length - 1, message
     messageElement.find('.ch_name .name_text').text(mes.name);
     messageElement.find('.timestamp').text(timestamp).attr('title', `${mes.extra?.api ? mes.extra.api + ' - ' : ''}${mes.extra?.model ?? ''}`);
     messageElement.find('.mesIDDisplay').text(`#${messageId}`);
+    if (preview) {
+        // Only inert text in the active theme. Do not run Markdown, hooks,
+        // media loaders or global chat-dependent controls before recovery.
+        messageElement.find('.mes_text').text(mes.mes);
+        return messageElement;
+    }
     tokenCount && messageElement.find('.tokenCounterDisplay').text(`${tokenCount}t`);
     mes.title && messageElement.attr('title', mes.title);
     timerValue && messageElement.find('.mes_timer').attr('title', timerTitle).text(timerValue);
@@ -7295,7 +7314,7 @@ export function deactivateSendButtons() {
 }
 
 export function resetChatState() {
-    chatReadVersion++;
+    invalidateChatRead();
     blockChatRead(false);
     // replaces deleted charcter name with system user since it will be displayed next.
     name2 = (this_chid === undefined && neutralCharacterName) ? neutralCharacterName : systemUserName;
@@ -7642,19 +7661,13 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
     };
 
     try {
-        const saveChatRequest = await compressRequest({
-            method: 'POST',
-            cache: 'no-cache',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                ch_name: characters[this_chid].name,
-                file_name: fileName,
-                chat: [chatHeader, ...trimmedChat],
-                avatar_url: characters[this_chid].avatar,
-                force: force,
-            }),
+        const result = await saveChatFile('/api/chats/save', {
+            ch_name: characters[this_chid].name,
+            file_name: fileName,
+            chat: [chatHeader, ...trimmedChat],
+            avatar_url: characters[this_chid].avatar,
+            force: force,
         });
-        const result = await fetch('/api/chats/save', saveChatRequest);
 
         if (result.ok) {
             return;
@@ -7841,28 +7854,92 @@ export async function unshallowCharacter(characterId) {
     await getOneCharacter(avatar);
 }
 
+function canPreviewChat() {
+    if (window.stAccountStartup?.complete !== false || power_user.progressive_startup_history !== true
+        || !power_user.auto_load_chat || !power_user.auto_scroll_chat_to_bottom || power_user.waifuMode
+        || !(power_user.chat_truncation > startupPageSize) || window.EjsTemplate || MessageFormatter.hasHooks
+        || chatElement[0].hasAttribute('data-require-full-history') || power_user.user_prompt_bias
+        || !window.ReadableStream || !window.TextDecoder) return false;
+    return allowsChatPreview() && !getRegexScripts({ allowedOnly: true }).some(script => !script.disabled);
+}
+
+// Preview only ordinary messages that do not depend on the global history.
+// Rich content and extension hooks run once, after the complete array is ready.
+function previewChatTail(tail, total) {
+    if (chat.length || chatElement.children('.mes').length || !canPreviewChat()) return [];
+    if (tail.some(m => !m || typeof m.name !== 'string' || typeof m.mes !== 'string' || m.is_system
+        || (m.force_avatar && m.force_avatar !== default_avatar && !(m.original_avatar && m.force_avatar === getThumbnailUrl('avatar', m.original_avatar)))
+        || /[<>{}]|!\[/.test(m.mes) || m.extra?.display_text || m.extra?.reasoning || m.extra?.type
+        || m.extra?.media || m.extra?.image || m.extra?.file || m.extra?.files || m.extra?.bias)) return [];
+    const nodes = tail.map((message, i) => {
+        const element = updateMessageElement(message, { messageId: total - tail.length + i, preview: true })[0];
+        element.inert = true;
+        element.setAttribute('data-st-chat-preview', '');
+        return element;
+    });
+    chatElement[0].append(...nodes);
+    chatElement[0].scrollTop = chatElement[0].scrollHeight;
+    return nodes;
+}
+
+export function saveChatFile(url, target) {
+    const body = JSON.stringify(target);
+    const send = async extra => fetch(url, await compressRequest({
+        method: 'POST', cache: 'no-cache', headers: { ...getRequestHeaders(), ...extra }, body,
+    }));
+    return activeRevision?.matches(target) ? activeRevision.save(send) : send({});
+}
+
+export async function requestChatFile(url, body, read) {
+    const headers = getRequestHeaders();
+    const segmented = !!read && canPreviewChat();
+    if (segmented) headers['X-ST-Chat-Window'] = 'tail-v1';
+    const request = () => fetch(url, { method: 'POST', headers, cache: 'no-cache', body: JSON.stringify(body), signal: read?.signal });
+    let response = await request();
+    if (!response.ok) throw new Error('Chat could not be loaded');
+    function accept(data) {
+        if (read?.current() && Array.isArray(data)) activeRevision = chatRevision(body, response);
+        return data;
+    }
+    if (segmented && response.headers.get('content-type')?.startsWith('application/x-ndjson')) {
+        let timer;
+        let preview = [];
+        try {
+            return accept(await readChatWindow(response, read.current, (tail, total) => {
+                // Local responses usually finish before the timer fires.
+                timer = setTimeout(() => {
+                    if (!read.current()) return;
+                    try {
+                        preview = previewChatTail(tail, total);
+                    } catch {
+                        // Optional preview must not prevent normal rendering.
+                    }
+                }, 80);
+            }));
+        } catch {
+            if (!read.current()) return null;
+        } finally {
+            clearTimeout(timer);
+            for (const node of preview) node.remove();
+        }
+        delete headers['X-ST-Chat-Window'];
+        response = await request();
+        if (!response.ok) throw new Error('Chat retry failed');
+    }
+    return accept(await response.json());
+}
+
 export async function getChat() {
     const read = beginChatRead();
     try {
         await unshallowCharacter(this_chid);
         if (!read.current()) return;
 
-        const response = await fetch('/api/chats/get', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            cache: 'no-cache',
-            body: JSON.stringify({
-                ch_name: characters[this_chid].name,
-                file_name: characters[this_chid].chat,
-                avatar_url: characters[this_chid].avatar,
-            }),
-        });
-
-        if (!response.ok) {
-            throw new Error('Chat could not be loaded');
-        }
-
-        const data = await response.json();
+        const data = await requestChatFile('/api/chats/get', {
+            ch_name: characters[this_chid].name,
+            file_name: characters[this_chid].chat,
+            avatar_url: characters[this_chid].avatar,
+        }, read);
         if (!read.current()) return;
         if (!Array.isArray(data)) throw new Error('Unexpected chat response');
         if (data.length > 0) {

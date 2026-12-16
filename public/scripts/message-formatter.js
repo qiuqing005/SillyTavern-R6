@@ -145,6 +145,10 @@ class MessageFormatter {
      */
     #hooks = new Map();
 
+    get hasHooks() {
+        return [...this.#hooks.values()].some(bucket => bucket.length > 0);
+    }
+
     /**
      * Exposes {@link formatting_stage} on the instance so extensions can
      * access stage constants without a separate import.

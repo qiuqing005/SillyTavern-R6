@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer';
 import encode from './png/encode.js';
 import extract from 'png-chunks-extract';
 import PNGtext from 'png-chunk-text';
+import { chatEngine, loadChatCore, useChatCore } from './chat-engine.js';
 
 /**
  * Writes Character metadata to a PNG image buffer.
@@ -88,7 +89,13 @@ export const parse = async (cardUrl, format) => {
 
     switch (fileFormat) {
         case 'png': {
+            // Wait for compilation before acquiring any large image buffers.
+            const core = chatEngine === 'auto' || chatEngine === 'rust' ? await loadChatCore() : null;
             const buffer = fs.readFileSync(cardUrl);
+            if (core && useChatCore('card', buffer.length)) {
+                const text = core.card(buffer);
+                if (text !== null) return text;
+            }
             return read(buffer);
         }
     }

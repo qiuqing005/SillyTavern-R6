@@ -33,6 +33,7 @@
 **/node_modules
 /node_modules
 /tests
+/tools/chat-core/target/
 
 # --- Sensitive Info ---
 **/.env*

@@ -20,6 +20,14 @@ export {
 
 /** @type {string[]} */
 export let extensionNames = [];
+let bundledAndroidHost = false;
+
+export function allowsChatPreview() {
+    const appearance = window.stAccountStartup?.profile?.extension;
+    return extensionNames.every(name => !name.startsWith('third-party/') || extension_settings.disabledExtensions.includes(name)
+        || (name === 'third-party/sillydroid-android-host' && bundledAndroidHost)
+        || (name === 'third-party/NVWA-Liquid-Glass' && appearance?.name === name && appearance.supported === true && window.stNvwaTakeover?.entryStarted));
+}
 
 /**
  * Holds the type of each extension.
@@ -1914,6 +1922,8 @@ export async function loadExtensionSettings(settings, versionChanged, enableAuto
     await eventSource.emit(event_types.EXTENSIONS_FIRST_LOAD);
     const prefetched = await takeStartupExtensionDiscovery();
     const extensions = Array.isArray(prefetched) ? prefetched : await discoverExtensions();
+    bundledAndroidHost = extensions.some(item => item.name === 'third-party/sillydroid-android-host'
+        && item.type === 'global' && item.bundledAndroidHost === true);
     extensionNames = extensions.map(x => x.name);
     extensionTypes = Object.fromEntries(extensions.map(x => [x.name, x.type]));
     manifests = await getManifests(extensionNames, Array.isArray(prefetched));

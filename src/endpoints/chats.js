@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import process from 'node:process';
+import { Readable } from 'node:stream';
 
 import express from 'express';
 import sanitize from 'sanitize-filename';
@@ -10,6 +11,8 @@ import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import _ from 'lodash';
 
 import validateAvatarUrlMiddleware from '../middleware/validateFileName.js';
+import { chatEngine, createMessageMatcher, loadChatCore, readSearchSnapshot, useChatCore } from '../chat-engine.js';
+import { cacheChat, canIndex, indexChat, prepareChat, sendIndexedChat } from '../chat-index.js';
 import {
     getConfigValue,
     humanizedDateTime,
@@ -346,6 +349,10 @@ async function checkChatIntegrity(filePath, integritySlug) {
 
     // Parse the first line of the chat file as JSON. Strip a UTF-8 BOM an external editor may have added.
     const firstLine = await readFirstLine(filePath);
+    return checkChatHeader(firstLine, filePath, integritySlug);
+}
+
+function checkChatHeader(firstLine, filePath, integritySlug) {
     const jsonData = tryParse(String(firstLine ?? '').replace(/^\uFEFF/, ''));
 
     // If the first line of a non-empty file is not a JSON object, the file may be corrupted or truncated.
@@ -390,8 +397,13 @@ async function checkChatIntegrity(filePath, integritySlug) {
  * @typedef {(textArray: string[]) => boolean} ChatMatchFunction
  */
 export async function getChatInfo(pathToFile, additionalData = {}, withMetadata = false, matcher = null) {
+    return scanChatInfo(pathToFile, additionalData, withMetadata, matcher, null);
+}
+
+async function scanChatInfo(pathToFile, additionalData, withMetadata, matcher, fragments) {
     const parsedPath = path.parse(pathToFile);
-    const hasMatcher = (typeof matcher === 'function');
+    const matchMessage = fragments ? createMessageMatcher(fragments) : null;
+    const hasMatcher = matchMessage !== null || typeof matcher === 'function';
 
     // A chat that is deleted while a scan is running is not an error: treat it like a corrupted chat and move on.
     const chatVanished = () => {
@@ -424,9 +436,61 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         return chatData;
     }
 
-    return new Promise((res, rej) => {
-        const fileStream = fs.createReadStream(pathToFile);
+    function finish({ lastLine, itemCounter, hasAnyMatch }) {
+        if (!lastLine) return chatData;
+        const jsonData = tryParse(lastLine);
+        if (jsonData && (jsonData.name || jsonData.character_name || jsonData.chat_metadata)) {
+            chatData.chat_items = itemCounter - 1;
+            chatData.mes = jsonData.mes || '[The message is empty]';
+            chatData.last_mes = jsonData.send_date || new Date(Math.round(stats.mtimeMs)).toISOString();
+        } else {
+            // Preserve the preview even if an external edit truncated the last line.
+            console.warn('Found an invalid or corrupted last line in a chat file:', pathToFile);
+            chatData.chat_items = Math.max(itemCounter - 2, 0);
+            chatData.mes = '[The message is empty]';
+        }
+        chatData.match = hasMatcher ? hasAnyMatch : true;
+        return chatData;
+    }
 
+    function readMetadata(line) {
+        const jsonData = tryParse(line);
+        if (jsonData && _.isObjectLike(jsonData.chat_metadata)) {
+            chatData.chat_metadata = jsonData.chat_metadata;
+        }
+    }
+
+    const operation = hasMatcher ? 'search' : 'summary';
+    if ((!hasMatcher || fragments?.length) && useChatCore(operation, stats.size)) {
+        const core = await loadChatCore();
+        if (core) {
+            try {
+                const info = await readSearchSnapshot(pathToFile, stats.size, snapshot => {
+                    const result = hasMatcher ? core.search(snapshot, fragments) : core.summary(snapshot);
+                    if (!result) return scanStream(Readable.from([snapshot]));
+                    if (withMetadata) {
+                        let end = snapshot.indexOf(10);
+                        if (end < 0) end = snapshot.length;
+                        if (snapshot[end - 1] === 13) end--;
+                        readMetadata(snapshot.toString('utf8', 0, end));
+                    }
+                    return finish(result);
+                });
+                if (info) return info;
+            } catch (error) {
+                if (error.code === 'ENOENT') return chatVanished();
+                throw error;
+            }
+        }
+    }
+
+    return scanStream(fs.createReadStream(pathToFile));
+
+    function scanStream(fileStream) {
+        return new Promise((res, rej) => listen(fileStream, res, rej));
+    }
+
+    function listen(fileStream, res, rej) {
         // The file can still disappear between the stat above and the stream opening
         fileStream.on('error', (error) => {
             if (error.code === 'ENOENT') {
@@ -455,16 +519,13 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         let hasAnyMatch = false;
         let matchBuffer = [];
         rl.on('line', (line) => {
-            if (withMetadata && itemCounter === 0) {
-                const jsonData = tryParse(line);
-                if (jsonData && _.isObjectLike(jsonData.chat_metadata)) {
-                    chatData.chat_metadata = jsonData.chat_metadata;
-                }
-            }
+            if (withMetadata && itemCounter === 0) readMetadata(line);
             // Skip matching if any match was already found
             if (hasMatcher && !hasAnyMatch && itemCounter > 0) {
                 const jsonData = tryParse(line);
-                if (jsonData) {
+                if (jsonData && matchMessage) {
+                    hasAnyMatch = matchMessage(jsonData.mes);
+                } else if (jsonData) {
                     matchBuffer.push(jsonData.mes || '');
                     if (matcher(matchBuffer)) {
                         hasAnyMatch = true;
@@ -475,33 +536,8 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             itemCounter++;
             lastLine = line;
         });
-        rl.on('close', () => {
-            if (lastLine) {
-                const jsonData = tryParse(lastLine);
-                if (jsonData && (jsonData.name || jsonData.character_name || jsonData.chat_metadata)) {
-                    chatData.chat_items = (itemCounter - 1);
-                    chatData.mes = jsonData.mes || '[The message is empty]';
-                    chatData.last_mes = jsonData.send_date || new Date(Math.round(stats.mtimeMs)).toISOString();
-                    chatData.match = hasMatcher ? hasAnyMatch : true;
-
-                    res(chatData);
-                } else {
-                    // The last line is unparseable or lacks known fields (e.g. a truncated write or an external edit).
-                    // Resolve a degraded preview from the stat data instead of hiding an otherwise intact chat
-                    // from the chat list, search and recents.
-                    console.warn('Found an invalid or corrupted last line in a chat file:', pathToFile);
-                    // Exclude both the metadata line and the unreadable trailing line.
-                    chatData.chat_items = Math.max(itemCounter - 2, 0);
-                    chatData.mes = '[The message is empty]';
-                    chatData.match = hasMatcher ? hasAnyMatch : true;
-                    res(chatData);
-                }
-            } else {
-                // The file was truncated after the stat reported a non-zero size; treat it like an empty chat
-                res(chatData);
-            }
-        });
-    });
+        rl.on('close', () => res(finish({ lastLine, itemCounter, hasAnyMatch })));
+    }
 }
 
 export const router = express.Router();
@@ -527,18 +563,47 @@ class IntegrityMismatchError extends Error {
  * @param {string} handle The users handle, passed to getBackupFunction.
  * @param {string} cardName Passed to backupChat.
  * @param {string} backupDirectory Passed to backupChat.
+ * @param {string} [expectedRevision] Content hash returned by an indexed read.
  */
-export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false, handle, cardName, backupDirectory) {
-    const jsonlData = chatData?.map(m => JSON.stringify(m)).join('\n');
+export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false, handle, cardName, backupDirectory, expectedRevision) {
+    const lines = chatData?.map(m => JSON.stringify(m));
+    const jsonlData = lines?.join('\n');
 
     const doIntegrityCheck = (checkIntegrity && !skipIntegrityCheck);
     const chatIntegritySlug = doIntegrityCheck ? chatData?.[0]?.chat_metadata?.integrity : undefined;
 
-    if (chatIntegritySlug && !await checkChatIntegrity(filePath, chatIntegritySlug)) {
+    // No await between comparing the current revision and replacing the file.
+    // Older clients without a revision keep the original integrity protocol.
+    if (doIntegrityCheck && expectedRevision && chatEngine !== 'legacy') {
+        const source = /^[0-9a-f]{64}$/.test(expectedRevision)
+            && fs.statSync(filePath, { throwIfNoEntry: false })?.isFile() && fs.readFileSync(filePath);
+        if (!source || crypto.createHash('sha256').update(source).digest('hex') !== expectedRevision) {
+            throw new IntegrityMismatchError('Chat changed since the indexed read.');
+        }
+        const end = source.indexOf(10);
+        if (chatIntegritySlug && !checkChatHeader(source.toString('utf8', 0, end < 0 ? source.length : end), filePath, chatIntegritySlug)) {
+            throw new IntegrityMismatchError('Chat header does not match the indexed read.');
+        }
+    } else if (chatIntegritySlug && !await checkChatIntegrity(filePath, chatIntegritySlug)) {
         throw new IntegrityMismatchError(`Chat integrity check failed for "${filePath}". The expected integrity slug was "${chatIntegritySlug}".`);
     }
-    tryWriteFileSync(filePath, jsonlData);
+    const body = prepareChat(lines, jsonlData);
+    tryWriteFileSync(filePath, body?.subarray(1, -1) ?? jsonlData);
     getBackupFunction(handle, cardName)(backupDirectory, cardName, jsonlData);
+    let revision;
+    if (body) {
+        // A cache failure must never turn a committed save into a failed save.
+        try {
+            revision = (await cacheChat(filePath, body, lines.length))?.revision;
+        } catch {
+            console.warn('[Chats] Could not prepare the read cache.');
+        }
+    }
+    // Editing across a cache size boundary must not drop the write guard.
+    if (!revision && expectedRevision && chatEngine !== 'legacy') {
+        revision = crypto.createHash('sha256').update(jsonlData).digest('hex');
+    }
+    return revision;
 }
 
 router.post('/save', validateAvatarUrlMiddleware, async function (request, response) {
@@ -553,7 +618,8 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
         }
 
         if (Array.isArray(chatData)) {
-            await trySaveChat(chatData, chatFilePath, request.body.force, handle, cardName, request.user.directories.backups);
+            const revision = await trySaveChat(chatData, chatFilePath, request.body.force, handle, cardName, request.user.directories.backups, request.get('X-ST-Chat-Revision'));
+            if (revision) response.set('X-ST-Chat-Revision', revision);
             return response.send({ ok: true });
         } else {
             return response.status(400).send({ error: 'The request\'s body.chat is not an array.' });
@@ -582,6 +648,10 @@ export function getChatData(chatFilePath) {
         throw error;
     }
 
+    return parseChatData(chatJSON);
+}
+
+function parseChatData(chatJSON) {
     const records = [];
     for (const line of chatJSON.split('\n')) {
         const text = line.trim();
@@ -593,7 +663,32 @@ export function getChatData(chatFilePath) {
     return records;
 }
 
-router.post('/get', validateAvatarUrlMiddleware, function (request, response) {
+// Keep the synchronous getChatData export for callers outside the HTTP routes.
+async function sendChatResponse(chatFilePath, response) {
+    if (chatEngine === 'legacy') return response.send(getChatData(chatFilePath));
+    let content;
+    try {
+        content = await fs.promises.readFile(chatFilePath);
+    } catch (error) {
+        if (error.code === 'ENOENT') return response.send([]);
+        throw error;
+    }
+    const indexed = canIndex(content.length) && !response.app.get('json replacer')
+        && !response.app.get('json spaces') && !response.app.get('json escape');
+    if (indexed) {
+        const entry = await indexChat(chatFilePath, content, parseChatData).catch(() => null);
+        if (entry) return sendIndexedChat(response, entry);
+    }
+    let data;
+    if (useChatCore('read', content.length)) {
+        const core = await loadChatCore();
+        data = core?.records(content);
+    }
+    data ??= parseChatData(content.toString('utf8'));
+    return response.send(data);
+}
+
+router.post('/get', validateAvatarUrlMiddleware, async function (request, response) {
     try {
         const dirName = String(request.body.avatar_url).replace('.png', '');
         const directoryPath = path.join(request.user.directories.chats, dirName);
@@ -608,7 +703,7 @@ router.post('/get', validateAvatarUrlMiddleware, function (request, response) {
         const chatFileName = `${String(request.body.file_name)}.jsonl`;
         const chatFilePath = path.join(directoryPath, sanitize(chatFileName));
 
-        return response.send(getChatData(chatFilePath));
+        return await sendChatResponse(chatFilePath, response);
     } catch (error) {
         console.error(error);
         return response.sendStatus(500);
@@ -866,7 +961,7 @@ router.post('/import', validateAvatarUrlMiddleware, function (request, response)
     }
 });
 
-router.post('/group/get', (request, response) => {
+router.post('/group/get', async (request, response) => {
     if (!request.body || !request.body.id) {
         return response.sendStatus(400);
     }
@@ -875,7 +970,7 @@ router.post('/group/get', (request, response) => {
     const chatFilePath = path.join(request.user.directories.groupChats, sanitize(`${id}.jsonl`));
 
     try {
-        return response.send(getChatData(chatFilePath));
+        return await sendChatResponse(chatFilePath, response);
     } catch (error) {
         console.error(error);
         return response.sendStatus(500);
@@ -933,7 +1028,8 @@ router.post('/group/save', async function (request, response) {
         const chatData = request.body.chat;
 
         if (Array.isArray(chatData)) {
-            await trySaveChat(chatData, chatFilePath, request.body.force, handle, String(id), request.user.directories.backups);
+            const revision = await trySaveChat(chatData, chatFilePath, request.body.force, handle, String(id), request.user.directories.backups, request.get('X-ST-Chat-Revision'));
+            if (revision) response.set('X-ST-Chat-Revision', revision);
             return response.send({ ok: true });
         } else {
             return response.status(400).send({ error: 'The request\'s body.chat is not an array.' });
@@ -1020,8 +1116,9 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
         };
 
         for (const chatFile of chatFiles) {
-            const matcher = query ? hasTextMatch : null;
-            const chatInfo = await getChatInfo(chatFile, {}, false, matcher);
+            const chatInfo = query && chatEngine !== 'legacy'
+                ? await scanChatInfo(chatFile, {}, false, null, fragments)
+                : await getChatInfo(chatFile, {}, false, query ? hasTextMatch : null);
             const hasMatch = chatInfo.match || hasTextMatch([chatInfo.file_id ?? '']);
 
             // Skip corrupted or invalid chat files

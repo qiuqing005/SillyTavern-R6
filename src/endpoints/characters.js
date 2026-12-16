@@ -22,6 +22,7 @@ import { invalidateThumbnail } from './thumbnails.js';
 import { importRisuSprites } from './sprites.js';
 import { getUserDirectories } from '../users.js';
 import { getChatInfo } from './chats.js';
+import { chatEngine } from '../chat-engine.js';
 import { ByafParser } from '../byaf.js';
 import { CharXParser, persistCharXAssets } from '../charx.js';
 import cacheBuster from '../middleware/cacheBuster.js';
@@ -29,6 +30,7 @@ import cacheBuster from '../middleware/cacheBuster.js';
 // With 100 MB limit it would take roughly 3000 characters to reach this limit
 const memoryCacheCapacity = getConfigValue('performance.memoryCacheCapacity', '100mb');
 const memoryCache = new MemoryLimitedMap(memoryCacheCapacity);
+const pendingCards = new Map();
 // Some Android devices require tighter memory management
 const isAndroid = process.platform === 'android';
 // Use shallow character data for the character list
@@ -48,7 +50,7 @@ class DiskCache {
      */
     static SYNC_INTERVAL = 5 * 60 * 1000;
 
-    /** @type {import('node-persist').LocalStorage} */
+    /** @type {Promise<import('node-persist').LocalStorage>} */
     #instance;
 
     /** @type {NodeJS.Timeout} */
@@ -101,21 +103,27 @@ class DiskCache {
      * @returns {Promise<import('node-persist').LocalStorage>}
      */
     async instance() {
-        if (this.#instance) {
-            return this.#instance;
-        }
+        return this.#instance ??= this.#init().catch(error => {
+            this.#instance = undefined;
+            throw error;
+        });
+    }
 
-        this.#instance = storage.create({
+    async #init() {
+        const instance = storage.create({
             dir: this.cachePath,
             ttl: false,
             forgiveParseErrors: true,
             expiredInterval: 0,
+            // Concurrent requests for the same revision share a single writer.
+            // A queue would stall other cards until the next one-second tick.
+            writeQueue: chatEngine === 'legacy',
             // @ts-ignore
             maxFileDescriptors: 100,
         });
-        await this.#instance.init();
+        await instance.init();
         this.#syncInterval = setInterval(this.#syncCacheEntries.bind(this), DiskCache.SYNC_INTERVAL);
-        return this.#instance;
+        return instance;
     }
 
     /**
@@ -139,10 +147,16 @@ class DiskCache {
                     validKeys.add(path.parse(cache.getDatumPath(cacheKey)).base);
                 }
             }
-            for (const key of this.hashedKeys) {
-                if (!validKeys.has(key)) {
-                    await cache.removeItem(key);
-                }
+            const directories = new Set(directoriesList.map(dir => path.resolve(dir.characters)));
+            for (const hash of this.hashedKeys) {
+                if (validKeys.has(hash) || !/^[a-f0-9]{64}$/.test(hash)) continue;
+                // Periodic verification can cover just one account. node-persist
+                // hashes removeItem's input, so recover and check the original key.
+                const file = path.join(this.cachePath, hash);
+                if (!(await fs.promises.lstat(file)).isFile()) continue;
+                const { key } = await cache.readFile(file);
+                if (typeof key !== 'string' || !directories.has(path.resolve(path.dirname(key)))) continue;
+                if (path.basename(cache.getDatumPath(key)) === hash) await cache.removeItem(key);
             }
         } catch (error) {
             console.error('Error while verifying disk cache:', error);
@@ -165,8 +179,10 @@ export const diskCache = new DiskCache();
  */
 function getCacheKey(inputFile) {
     if (fs.existsSync(inputFile)) {
-        const stat = fs.statSync(inputFile);
-        return `${inputFile}-${stat.mtimeMs}`;
+        if (chatEngine === 'legacy') return `${inputFile}-${fs.statSync(inputFile).mtimeMs}`;
+        // External replacements can retain the previous filename, size and mtime.
+        const stat = fs.statSync(inputFile, { bigint: true });
+        return `${inputFile}-${stat.dev}-${stat.ino}-${stat.size}-${stat.mtimeNs}-${stat.ctimeNs}`;
     }
 
     return inputFile;
@@ -183,6 +199,15 @@ async function readCharacterData(inputFile, inputFormat = 'png') {
     if (memoryCache.has(cacheKey)) {
         return memoryCache.get(cacheKey);
     }
+    if (chatEngine === 'legacy') return loadCharacter(inputFile, inputFormat, cacheKey);
+    const key = `${inputFormat}:${cacheKey}`;
+    if (pendingCards.has(key)) return pendingCards.get(key);
+    const pending = loadCharacter(inputFile, inputFormat, cacheKey).finally(() => pendingCards.delete(key));
+    pendingCards.set(key, pending);
+    return pending;
+}
+
+async function loadCharacter(inputFile, inputFormat, cacheKey) {
     if (useDiskCache) {
         try {
             const cache = await diskCache.instance();
@@ -196,6 +221,7 @@ async function readCharacterData(inputFile, inputFormat = 'png') {
     }
 
     const result = await parse(inputFile, inputFormat);
+    if (chatEngine !== 'legacy' && cacheKey !== getCacheKey(inputFile)) return result;
     !isAndroid && memoryCache.set(cacheKey, result);
     if (useDiskCache) {
         try {

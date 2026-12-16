@@ -32,6 +32,8 @@ import {
     default_avatar,
     addOneMessage,
     beginChatRead,
+    requestChatFile,
+    saveChatFile,
     chatReadBlocked,
     clearChat,
     Generate,
@@ -194,15 +196,8 @@ async function regenerateGroup() {
  * @param {string} chatId Chat ID
  * @returns {Promise<ChatFile>} Array of chat messages
  */
-async function loadGroupChat(chatId) {
-    const response = await fetch('/api/chats/group/get', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ id: chatId }),
-    });
-
-    if (!response.ok) throw new Error('Could not load group chat');
-    const data = await response.json();
+async function loadGroupChat(chatId, read = null) {
+    const data = await requestChatFile('/api/chats/group/get', { id: chatId }, read);
     if (!Array.isArray(data)) throw new Error('Invalid group chat');
     return data;
 }
@@ -262,7 +257,7 @@ export async function getGroupChat(groupId, reload = false) {
         await validateGroup(group);
         await unshallowGroupMembers(groupId);
         if (!read.current()) return false;
-        data = await loadGroupChat(group.chat_id);
+        data = await loadGroupChat(group.chat_id, read);
         if (!read.current()) return false;
         await loadItemizedPrompts(getCurrentChatId());
         if (!read.current()) return false;
@@ -645,12 +640,7 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false) {
         user_name: 'unused',
         character_name: 'unused',
     };
-    const saveGroupChatRequest = await compressRequest({
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ id: chatId, chat: [chatHeader, ...chat], force: force }),
-    });
-    const response = await fetch('/api/chats/group/save', saveGroupChatRequest);
+    const response = await saveChatFile('/api/chats/group/save', { id: chatId, chat: [chatHeader, ...chat], force });
 
     if (!response.ok) {
         const errorData = await response.json();
